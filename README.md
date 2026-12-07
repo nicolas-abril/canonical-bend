@@ -39,10 +39,17 @@ tests/cases/nat_add_zero.bend:4:3 in add_zero: FILLED (0.31s, 3 searches, 2 cand
   Nothing of Bend is parsed or re-implemented here.
 - **Canonical itself, as a command** (`engine/`, Rust). Canonical is a Rust
   workspace; `engine/` is a short `main` around its `canonical-core` and
-  `canonical-compat` crates, taken unmodified from a pinned commit. It reads a
-  problem in Canonical's own JSON format (the one its Lean tactic exports) and
-  streams the terms it finds. The type theory, the constraint solving, the
-  heuristics and the parallel iterative deepening are all upstream's.
+  `canonical-compat` crates. It reads a problem in Canonical's own JSON format
+  (the one its Lean tactic exports) and streams the terms it finds. The type
+  theory, the constraint solving, the heuristics and the parallel iterative
+  deepening are all upstream's.
+- **One patch to Canonical: quantities.** Canonical was written for Lean,
+  where a variable may be used any number of times; bend2 counts uses. The
+  crates come from a [fork](https://github.com/nicolas-abril/Canonical) that
+  is upstream at a pinned commit plus one change (about 150 lines, see below):
+  a declaration may carry a quantity, and the search refuses an assignment
+  that uses a variable more often than its quantity allows. A problem with no
+  quantities searches exactly as upstream does.
 
 Earlier versions of this tool targeted Bend 3 and carried a hand port to Rust
 of [Canonical-min](https://github.com/chasenorman/Canonical-min), the
@@ -76,6 +83,9 @@ interface: after a bend2 change that touches it, `tests/run.ts` says so.
     --only-premises    use only the defs the goal names and the --premise ones
     --no-pairs         no case splits on two variables at once
     --split-depth N    nested case splits (default 2; 0 for none)
+    --no-linear        do not have Canonical count uses: it then proposes terms
+                       that use a variable more often than bend2 allows, and
+                       bend2 refuses them one by one
     --in-place         write the filled holes back to the files
     --out PATH         write FILE.bend with its filled holes to PATH
     --json             the report as JSON
@@ -98,7 +108,8 @@ Each hole gets one of these statuses:
 - `filled`: a term was found and bend2 accepted the file with it;
 - `refused`: Canonical found terms but bend2 refused them all (the report
   shows bend2's last message);
-- `not found`: no term within the time;
+- `not found`: no term within the time (if bend2 refused some of the terms
+  found along the way, the report says how many and shows the last message);
 - `unsupported`: the goal is outside the fragment below, or the hole sits
   where bend2 infers a type and so has no goal;
 - `error`: bend2 does not reach the hole (the file fails before it).
@@ -136,7 +147,19 @@ Each hole gets one of these statuses:
      that variable, with the parameters before it as they are and the ones
      after it free. That is the recursive call bend2's termination check
      accepts, and it prints as one.
-4. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
+4. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
+   (erased), linear, or `+` (any number of uses). The engine counts as bend2's
+   checker does: an argument for a `-` parameter is dead and nothing in it is
+   a use (types, the endpoints of an equality, a rewrite's motive, a
+   constructor's datatype parameters); every other position counts once; an
+   erased variable admits no use that counts, a linear one at most one. A
+   recursive call also consumes the variables it is passed. Refining a term
+   only adds uses, so the engine drops a partial term as soon as it breaks a
+   quantity, with everything that could have been built from it. A hole that
+   sits in an erased position itself is searched without counting (the tool
+   asks bend2: only where uses count does bend2 refuse the def's bare name
+   for not being a smaller call).
+5. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
    statement can also be split: on each variable a `match` may scrutinize
    there, and on each pair of them, the tool writes the `match` with a hole
    per case and fills the cases in order as holes of their own, bend2 saying
@@ -144,7 +167,7 @@ Each hole gets one of these statuses:
    (`--split-depth`). The strategies share the hole's time by rounds of
    growing slices (0.25 s, 1 s, 4 s, ...), so a quick proof by induction is
    not starved by a direct search that never ends.
-5. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
+6. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
    checks the whole file. A term is kept when the file checks, or when bend2
    only stops at a comparison that a hole still open blocks. That is also how
    a program meets its examples: defs below the hole that compute with it
@@ -174,13 +197,15 @@ tests/cases/program_spec.bend:5:3 in double: FILLED (0.05s, 3 searches, 22 candi
 
 ## What to know
 
-- **bend2 counts uses, Canonical does not.** A parameter is consumed at most
-  once unless it is declared `+` (and an erased one, `-`, cannot be matched).
-  Canonical has no quantities, so it proposes terms that use a variable twice
-  and bend2 refuses them: such a hole ends `refused`, with bend2's "consumed
-  more than once". If the proof needs a variable twice, declare it `+n: Nat`
-  (see `tests/cases/many_uses.bend`). Arguments in erased positions, like the
-  endpoints passed to `Equal.cong`, do not count.
+- **bend2 counts uses.** A parameter is consumed at most once unless it is
+  declared `+` (and an erased one, `-`, cannot be matched). The search knows:
+  it only builds terms that respect that, so a proof that needs a variable
+  twice is not found while the variable is linear. Declare it `+n: Nat` (see
+  `tests/cases/many_uses.bend`). Arguments in erased positions, like the
+  endpoints passed to `Equal.cong`, do not count. What the search does not
+  know is what the rest of the def already consumed around a hole that is
+  one argument of a call: a term that reuses such a variable is still
+  refused by bend2.
 - **Examples underdetermine programs.** The search returns the first term the
   examples accept, which may be a constant.
 - **One universe.** Every `Kind(q)` is one type of types for Canonical; bend2
@@ -218,11 +243,23 @@ a split on two variables, an absurd hypothesis, a false goal (not found) and
 a goal outside the fragment. `bun run typecheck` (after `bun install`) type
 checks `src/` against bend2's own types.
 
+    bun tests/linear.ts
+
+checks the engine's counting of uses against bend2's, on the holes of
+`tests/linear/` (linear, erased and `+` variables, a lambda's binder, an
+erased constructor field, a rewrite, recursive calls). Each hole has an
+example no term satisfies, so bend2 judges every term found. Searched without
+counting, about a third of the terms are refused by bend2 for their uses;
+with counting none must be, and every term bend2 judged on other grounds
+without counting must be found again.
+
 ## Credit and license
 
-The search engine is **Canonical** by **Chase Norman** (MIT), built from
-[chasenorman/Canonical](https://github.com/chasenorman/Canonical) at the commit
-pinned in `engine/Cargo.toml`. **Bend 2** is
+The search engine is **Canonical** by **Chase Norman** (MIT):
+[chasenorman/Canonical](https://github.com/chasenorman/Canonical), built from
+the fork [nicolas-abril/Canonical](https://github.com/nicolas-abril/Canonical)
+(branch `linearity`: upstream plus the quantities patch) at the commit pinned
+in `engine/Cargo.toml`. **Bend 2** is
 [bendlang/bend](https://github.com/bendlang/bend) (Apache-2.0), fetched at the
 commit in `vendor/bend2.rev` and not redistributed here. This repository is
 MIT, see `LICENSE`.

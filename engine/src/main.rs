@@ -12,7 +12,9 @@
 //!
 //! Nothing of the search lives here: the type theory, the constraint solving,
 //! the heuristics and the parallel iterative deepening are the canonical-core
-//! and canonical-compat crates, unmodified.
+//! and canonical-compat crates, from a fork that adds one thing to upstream:
+//! a declaration may carry a quantity (`usage`), and the search then counts
+//! uses (canonical_core::linear).
 
 mod alloc;
 

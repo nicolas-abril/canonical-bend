@@ -9,11 +9,12 @@
 import { B, type HTerm, type LTerm, type Name } from "./bend.ts";
 import { sub_vars, visible, type HoleInfo } from "./holes.ts";
 import * as IR from "./ir.ts";
-import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, scope_nil, type Scope } from "./translate.ts";
+import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, quantity, scope_nil, type Scope } from "./translate.ts";
 
 export type Options = {
   premises: string[];       // --premise
   only_premises: boolean;   // --only-premises
+  linear: boolean;          // the engine counts uses (not with --no-linear)
 };
 
 // A recursive call of the hole's def that bend2's descent accepts: the
@@ -44,10 +45,38 @@ function premise_key(info: HoleInfo, name: string): Name | null {
   return null;
 }
 
-// Throws Unsupported when the goal is outside the fragment.
-export function problem_build(info: HoleInfo, opts: Options): Problem {
+// The context variables an argument consumes when it is passed where uses
+// count: a variable, or the variables in the fields of a constructor that
+// are not erased. A shape not understood consumes nothing here, which only
+// leaves more for bend2 to refuse.
+function consumed(info: HoleInfo, t: HTerm, out: number[]): void {
+  const s = B.term_strip(t);
+  if (s.$ === "Var") {
+    out.push(s.i);
+  } else if (s.$ === "Ctr") {
+    const ctr = B.book_ctr(info.book, s.k);
+    const adt = ctr === null ? undefined : info.book.tlds[ctr.f];
+    if (ctr === null || adt === undefined || adt.$ !== "ADT") {
+      return;
+    }
+    const doms = B.tele_unbind(info.book, ctr.T).doms;
+    if (doms.length !== adt.n + s.x.length) {
+      return;
+    }
+    s.x.forEach((x, j) => {
+      if (doms[adt.n + j][0].$ !== "None") {
+        consumed(info, x, out);
+      }
+    });
+  }
+}
+
+// Throws Unsupported when the goal is outside the fragment. `live`: bend2
+// counts uses at the hole (a hole in an erased position is free of that).
+export function problem_build(info: HoleInfo, opts: Options, live: boolean): Problem {
   const book = info.book;
   const tr = new Translator(book);
+  tr.linear = opts.linear && live;
   const notes: string[] = [];
 
   // the context: a variable the source cannot name still appears in types
@@ -74,7 +103,7 @@ export function problem_build(info: HoleInfo, opts: Options): Problem {
         d.typ = tr.type(a.T, sc);
       }, (why) => notes.push(a.k + " is not used: its type has " + why));
     }
-    params.push(d);
+    params.push(tr.linear ? IR.used(d, quantity(a.q)) : d);
   }
   tr.seeding = false;
 
@@ -102,7 +131,15 @@ export function problem_build(info: HoleInfo, opts: Options): Problem {
             }
             const name = "%ih" + String(ihs.size);
             const typ = tr.type(B.tele_fill(book, tld.T, prefix.concat([y]), info.ctx), sc);
-            params.push(IR.decl(name, typ));
+            // the call passes the columns before y, and y: it uses their variables
+            const uses: number[] = [];
+            prefix.concat([y]).forEach((c, k) => {
+              if (info.qs[k].$ !== "None") {
+                consumed(info, c, uses);
+              }
+            });
+            const names = uses.map((i) => sc.vars.get(i)?.name).filter((n): n is string => n !== undefined);
+            params.push(tr.linear ? IR.used(IR.decl(name, typ), 2, names) : IR.decl(name, typ));
             ihs.set(name, { name, prefix, y });
           }, (why) => notes.push("no induction hypothesis on " + y.k + ": " + why));
         }

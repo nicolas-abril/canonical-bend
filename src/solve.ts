@@ -58,6 +58,7 @@ type State = {
   // where bend2 fails with the hole left as ?TODO, if it does
   baseline: Checked;
   def: string | null;
+  live: boolean;         // bend2 counts uses at the hole
   skips: number;         // terms of the last search with no spelling
   solution: string | null;
   dead: boolean;
@@ -81,6 +82,7 @@ export class Solver {
   private readonly states = new Map<string, State>();
   private deadline = 0;
   private candidates = 0;
+  private refusals = 0;
   private searches = 0;
   private steps = 0;
   private last_refusal: string | null = null;
@@ -139,17 +141,26 @@ export class Solver {
     const key = site.pre + "\u0000" + site.post;
     let st = this.states.get(key);
     if (st === undefined) {
-      const pr = probe(await this.ws.check_with(this.file, site.pre + "?" + MARK + site.post));
+      const mark = await this.ws.check_with(this.file, site.pre + "?" + MARK + site.post);
+      const pr = probe(mark);
       const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
       st = {
-        probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, skips: 0,
+        probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
         solution: null, dead: !pr.ok, exhausted: false, tried: 0, refused: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
         st.taken = names_taken(info);
+        // Whether the hole is where uses count: there, and only there,
+        // bend2 refuses the def's own name for not being a smaller call
+        // (in an erased position it goes on to compare types).
+        if (this.o.linear) {
+          const e = (await this.ws.check_with(this.file, site.pre + B.name_show(info.file, info.def) + site.post)).err;
+          st.live = e !== null && typeof e.exp === "string" && e.exp.startsWith("a call smaller than")
+            && e.def === info.def && e.spn !== undefined && e.spn.beg === mark.err?.spn?.beg;
+        }
         try {
-          st.problem = problem_build(info, this.o);
+          st.problem = problem_build(info, this.o, st.live);
         } catch (e) {
           if (!(e instanceof Unsupported)) {
             throw e;
@@ -157,6 +168,7 @@ export class Solver {
           st.problem = e;
           st.exhausted = true;
         }
+        this.log("  uses " + (st.live ? "are counted" : this.o.linear ? "are not counted here" : "are left to bend2"));
         if (st.problem instanceof Unsupported) {
           this.log("  outside the fragment: " + st.problem.why);
         } else {
@@ -200,6 +212,8 @@ export class Solver {
         return true;
       }
       st.refused.add(text);
+      this.refusals += 1;
+      this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
       return checked >= this.o.count || this.remaining() <= 0;
     });
     this.steps += r.steps;
@@ -392,12 +406,14 @@ export class Solver {
     if (!st.probe.ok) {
       return done(st.probe.status, st.probe.why);
     }
-    if (this.candidates > 0) {
+    // refused: bend2 took none of the terms found, not even for one case
+    if (this.candidates > 0 && this.refusals === this.candidates) {
       return done("refused", this.last_refusal);
     }
     if (st.problem instanceof Unsupported && this.searches === 0) {
       return done("unsupported", "the goal has " + st.problem.why);
     }
-    return done("not found", timed_out || !st.dead ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space");
+    return done("not found", (timed_out || !st.dead ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space")
+      + (this.refusals === 0 ? "" : "; bend2 refused " + String(this.refusals) + " of the terms found, the last with:\n" + String(this.last_refusal)));
   }
 }

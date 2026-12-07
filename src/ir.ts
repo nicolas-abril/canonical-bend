@@ -8,7 +8,13 @@
 // A let with a type may head a term the search builds; a let's equations are
 // its reduction rules.
 
-export type IRDecl = { name: string; typ: IRExpr | null; equations: IREquation[] };
+// `usage` is the engine's addition to the format (canonical_core::linear):
+// how often the variable may be used where uses count (0 erased, 1 once, 2
+// any number), and, as a parameter, whether its argument counts at all (0:
+// it does not); `uses` names params declared beside it that a use of it also
+// uses. Left out, nothing is restricted.
+export type IRUsage = { quantity: 0 | 1 | 2; uses: string[] };
+export type IRDecl = { name: string; typ: IRExpr | null; equations: IREquation[]; usage?: IRUsage };
 export type IRExpr = { params: IRDecl[]; lets: IRDecl[]; spine: IRSpine };
 export type IRSpine = { head: string; args: IRExpr[] };
 
@@ -19,6 +25,13 @@ export type IREquation = { lhs: IRSpine; rhs: IRSpine; is_redex: boolean; specul
 
 export function decl(name: string, typ: IRExpr | null = null, equations: IREquation[] = []): IRDecl {
   return { name, typ, equations };
+}
+
+export function used(d: IRDecl, quantity: 0 | 1 | 2, uses: string[] = []): IRDecl {
+  if (quantity !== 2 || uses.length > 0) {
+    d.usage = { quantity, uses };
+  }
+  return d;
 }
 
 export function expr(spine: IRSpine, params: IRDecl[] = []): IRExpr {

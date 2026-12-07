@@ -15,8 +15,10 @@ const HERE = path.dirname(url.fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 const BEND = process.env.BEND2_DIR ?? path.join(ROOT, "vendor", "bend2");
 
-// name, the statuses expected, extra arguments
-const CASES: Array<[string, string[], string[]]> = [
+// name, the statuses expected, extra arguments, and where it matters the
+// most candidates bend2 may be asked to check: with uses counted by the
+// engine, terms that use a linear variable twice never get that far
+const CASES: Array<[string, string[], string[], number?]> = [
   ["nat_add_zero", ["filled"], []],
   ["nat_add_succ", ["filled"], []],
   ["list_append_nil", ["filled"], []],
@@ -25,7 +27,8 @@ const CASES: Array<[string, string[], string[]]> = [
   ["law_hole", ["filled"], []],
   ["program_spec", ["filled"], []],
   ["user_type", ["filled", "filled"], ["--premise", "Nat.add"]],
-  ["uses_dep", ["filled", "filled"], []],
+  ["uses_dep", ["filled", "filled"], [], 6],
+  ["dead_hole", ["filled"], ["--premise", "Nat.add"]],
   ["many_uses", ["filled"], []],
   ["pair_split", ["filled"], ["--split-depth", "1"]],
   ["absurd", ["filled"], []],
@@ -51,7 +54,7 @@ const only = process.argv.slice(2);
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canonical-bend-test-"));
 fs.cpSync(path.join(HERE, "cases"), dir, { recursive: true });
 let failed = 0;
-for (const [name, want, extra] of CASES) {
+for (const [name, want, extra, most] of CASES) {
   if (only.length > 0 && !only.includes(name)) {
     continue;
   }
@@ -63,9 +66,11 @@ for (const [name, want, extra] of CASES) {
   const secs = ((performance.now() - start) / 1000).toFixed(1);
   let got: string[] = [];
   let why = "";
+  let candidates = 0;
   try {
     const report = JSON.parse(proc.stdout.toString());
     got = report.holes.map((h: { status: string }) => h.status);
+    candidates = report.holes.reduce((n: number, h: { candidates: number }) => n + h.candidates, 0);
     why = report.holes.filter((h: { status: string }) => h.status !== "filled")
       .map((h: { message: string | null }) => h.message ?? "").join("\n");
   } catch {
@@ -73,6 +78,10 @@ for (const [name, want, extra] of CASES) {
   }
   const all = want.every((s) => s === "filled");
   let ok = got.join(",") === want.join(",") && proc.exitCode === (all ? 0 : 1);
+  if (ok && most !== undefined && candidates > most) {
+    ok = false;
+    why = String(candidates) + " candidates were checked, more than the " + String(most) + " expected";
+  }
   if (ok && all) {
     const text = fs.readFileSync(file, "utf8");
     const fail = text.includes("?TODO") ? "a ?TODO is left in the file" : await bend_check(file);

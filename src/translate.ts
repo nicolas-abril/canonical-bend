@@ -6,11 +6,14 @@
 // leaves them out of the term), and a def's reduction rules are read off its
 // flattened body, the tree of lambdas and lambda-matches bend2 checks.
 //
-// Canonical has one universe and no quantities, so every Kind(q) is the one
-// type of types (%Type) here; bend2 checks kinds and usage when a candidate
-// is spliced back into the file.
+// Canonical has one universe, so every Kind(q) is the one type of types
+// (%Type) here; bend2 checks kinds when a candidate is spliced back into the
+// file. Quantities do go along (the engine counts uses, see ir.ts): each
+// binder of a type carries bend2's own quantity, so that an argument for a -
+// parameter is a position where uses do not count, and a binder a term
+// introduces is used as often as its type says.
 
-import { B, type Book, type HTerm, type Name } from "./bend.ts";
+import { B, type Book, type HTerm, type Name, type Quant } from "./bend.ts";
 import * as IR from "./ir.ts";
 
 // A term, a type or a def outside the fragment: what refuses it.
@@ -88,10 +91,18 @@ function equal_rules(key: Name, name: string, arity: number): IR.IREquation[] | 
   return null;
 }
 
-function specials(): IR.IRDecl[] {
-  const T = () => IR.decl("T", IR.atom(TYPE));
-  const a = () => IR.decl("a", IR.atom("T"));
-  const b = () => IR.decl("b", IR.atom("T"));
+export function quantity(q: Quant): 0 | 1 | 2 {
+  return q.$ === "None" ? 0 : q.$ === "Lone" ? 1 : 2;
+}
+
+// `linear`: with bend2's quantities, as check-eql, check-rfl and check-rwt
+// have them: types and endpoints are dead, a rewrite's equation and body
+// are not.
+function specials(linear: boolean): IR.IRDecl[] {
+  const dead = (d: IR.IRDecl) => linear ? IR.used(d, 0) : d;
+  const T = () => dead(IR.decl("T", IR.atom(TYPE)));
+  const a = () => dead(IR.decl("a", IR.atom("T")));
+  const b = () => dead(IR.decl("b", IR.atom("T")));
   const eq = (x: string, y: string) => IR.spine(EQ, [IR.atom("T"), IR.atom(x), IR.atom(y)]);
   return [
     IR.decl(TYPE),
@@ -108,7 +119,7 @@ function specials(): IR.IRDecl[] {
     IR.decl(RW, IR.expr(IR.spine("P", [IR.atom("b")]), [
       T(), a(), b(),
       IR.decl("e", IR.expr(eq("a", "b"))),
-      IR.decl("P", IR.expr(IR.spine(TYPE), [IR.decl("x", IR.atom("T"))])),
+      dead(IR.decl("P", IR.expr(IR.spine(TYPE), [IR.decl("x", IR.atom("T"))]))),
       IR.decl("body", IR.expr(IR.spine("P", [IR.atom("a")]))),
     ]), [{
       lhs: IR.spine(RW, [IR.atom(IR.WILD), IR.atom(IR.WILD), IR.atom(IR.WILD),
@@ -128,6 +139,8 @@ export class Translator {
   // the defs named while `seeding` is on (the goal and the context)
   readonly mentioned = new Set<Name>();
   seeding = false;
+  // whether binders carry their quantities to the engine
+  linear = false;
   private work: Global[] = [];
   private pats = 0;
 
@@ -241,7 +254,12 @@ export class Translator {
       const full = this.globals.size <= this.lim.globals;
       if (g.typed && g.decl.typ === null) {
         this.guard(() => {
-          g.decl.typ = this.type(g.ty, scope_nil());
+          const typ = this.type(g.ty, scope_nil());
+          // a constructor term does not write its datatype's parameters
+          for (let j = 0; this.linear && j < g.np && j < typ.params.length; j++) {
+            typ.params[j].usage = { quantity: 0, uses: [] };
+          }
+          g.decl.typ = typ;
         }, (why) => this.notes.push(g.name + " has no type here: " + why));
       }
       if (g.kind === "def" && !g.done && full) {
@@ -256,7 +274,7 @@ export class Translator {
   // The definitions of the problem: the built-in symbols, then the globals.
   lets(): IR.IRDecl[] {
     this.process();
-    return specials().concat([...this.globals.values()].map((g) => g.decl));
+    return specials(this.linear).concat([...this.globals.values()].map((g) => g.decl));
   }
 
   // Runs f; a term outside the fragment, or one bend2 itself refuses to
@@ -309,7 +327,7 @@ export class Translator {
     while (t.$ === "All") {
       const dom = this.type(t.A, sc);
       const [x, sc2, name] = this.bind(sc, t.k, t.A);
-      params.push(IR.decl(name, dom));
+      params.push(this.linear ? IR.used(IR.decl(name, dom), quantity(t.q)) : IR.decl(name, dom));
       sc = sc2;
       t = this.wnf(t.B(x));
     }

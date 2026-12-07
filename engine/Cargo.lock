@@ -1041,7 +1041,7 @@ dependencies = [
 [[package]]
 name = "canonical-compat"
 version = "0.1.0"
-source = "git+https://github.com/chasenorman/Canonical?rev=620f35c3be341c28dca2a50287f95ae024c04c56#620f35c3be341c28dca2a50287f95ae024c04c56"
+source = "git+https://github.com/nicolas-abril/Canonical?rev=f0d3ec57daba330c2cd7cb15d3e3851ffb86029a#f0d3ec57daba330c2cd7cb15d3e3851ffb86029a"
 dependencies = [
  "axum",
  "canonical-core",
@@ -1056,7 +1056,7 @@ dependencies = [
 [[package]]
 name = "canonical-core"
 version = "0.1.0"
-source = "git+https://github.com/chasenorman/Canonical?rev=620f35c3be341c28dca2a50287f95ae024c04c56#620f35c3be341c28dca2a50287f95ae024c04c56"
+source = "git+https://github.com/nicolas-abril/Canonical?rev=f0d3ec57daba330c2cd7cb15d3e3851ffb86029a#f0d3ec57daba330c2cd7cb15d3e3851ffb86029a"
 dependencies = [
  "arc-swap",
  "burn",
