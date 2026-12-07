@@ -253,6 +253,53 @@ take bend2 itself longer than that to check. About half of the fills are
 `{==}`; the rest are an application of a lemma above the hole (often the
 author's own proof, to the letter) or a `match` with its cases filled.
 
+## On Canonical's own suite
+
+Upstream Canonical publishes its results on the Natural Number Game
+(`lean/Results/NNG-Canonical.lean`): 74 problems, 62 solved by the Lean tactic
+with a premise list each, 12 left as `sorry`. `suites/nng/nng.bend` states the
+same 74 in Bend 2, each a def whose body is a hole, with Lean's arithmetic
+(recursion on the second argument) and Lean's premise lists; the file's
+header says what had to change (`≤` is the game's own `∃ c, b = a + c`, the
+axioms are functions, no classical axiom).
+
+    bun suites/run.ts suites/nng/nng.bend --timeout 5
+
+runs every problem by itself, the other holes left open, the search held to
+the problem's premises as Lean's is. Measured on 2026-12-07, both tools on the
+same machine, Lean's at its own timeouts (`suites/nng/RESULTS.md` has every
+problem):
+
+| | Lean Canonical | canonical-bend, 5 s | canonical-bend, 30 s |
+|---|---|---|---|
+| the 62 Lean's file solves | 59 | 39 | 44 |
+| the 12 it leaves as `sorry` | | 1 | 1 |
+| time on the 37 both solve in 5 s: median | 0.016 s | 0.032 s | |
+| the same, mean | 0.12 s | 0.37 s | |
+
+On what both solve, Lean's tactic is quicker on 26 problems and this tool on
+11: a proof by induction costs this tool a round of case splits (0.3 s and
+up) where Lean's tactic answers in 20 ms. Two problems go the other way
+(`add_right_cancel`, `one_le_of_ne_zero`: no proof from Lean's tactic in its
+5 s here).
+
+The two do not play the same game, though. Lean's tactic hands its search
+`simp`, and the Lean file states the problems on Lean's own `Nat`, whose
+library already holds them as simp lemmas: its proof of `mul_assoc` is
+`simp only [Nat.mul_assoc]`. Here `add`, `mul` and `pow` are new defs and
+nothing is known about them but the premises. The other thing Lean's front
+end does and this one does not is to instantiate a constructor's type
+parameters from the goal before the search: without it the search rebuilds
+`c => {b == add(a, c)}` by itself, and the engine does not leave `add(a, ?)`
+open in a term it built while it looks for the witness. That is every `≤`
+problem here (a datatype whose constructor states the equation itself gets
+its witness at once).
+
+The rest of upstream's results either needs Mathlib (sets, reals, groups,
+topology) or resynthesizes Lean's own prelude (universes, instances,
+`Decidable`); a few items of the latter have a Bend twin, the files as they
+stand do not.
+
 ## What Canonical sees
 
 In full: datatypes with parameters and their constructors (`Nat`, `Bool`,
