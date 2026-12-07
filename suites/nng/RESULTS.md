@@ -4,7 +4,8 @@ Measured on 2026-12-07 at commit 5a77087. One line per problem of `nng.bend`.
 
 The Lean column is not the same game: the Lean file states the problems on
 Lean's own `Nat`, the tactic may use `simp`, and Lean's library already holds
-most of them as simp lemmas (its proof of `mul_assoc` is
+many of them (41 of its 59 proofs go through `simp`, with lemmas such as
+`Nat.add_assoc`, `Nat.succ_mul` and `Nat.pow_add`; its proof of `mul_assoc` is
 `simp only [Nat.mul_assoc]`). Here the arithmetic is new defs.
 
 - **Lean**: upstream Canonical's tactic on `NNG-Canonical.lean` (CanonicalLean

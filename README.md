@@ -285,9 +285,10 @@ up) where Lean's tactic answers in 20 ms. Two problems go the other way
 
 The two do not play the same game, though. Lean's tactic hands its search
 `simp`, and the Lean file states the problems on Lean's own `Nat`, whose
-library already holds them as simp lemmas: its proof of `mul_assoc` is
-`simp only [Nat.mul_assoc]`. Here `add`, `mul` and `pow` are new defs and
-nothing is known about them but the premises. The other thing Lean's front
+library already holds many of them: 41 of its 59 proofs go through `simp`,
+with lemmas such as `Nat.add_assoc`, `Nat.succ_mul` and `Nat.pow_add`, and its
+proof of `mul_assoc` is `simp only [Nat.mul_assoc]`. Here `add`, `mul` and
+`pow` are new defs and nothing is known about them but the premises. The other thing Lean's front
 end does and this one does not is to instantiate a constructor's type
 parameters from the goal before the search: without it the search rebuilds
 `c => {b == add(a, c)}` by itself, and the engine does not leave `add(a, ?)`
