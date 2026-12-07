@@ -92,6 +92,41 @@ fn main() {
 
     alloc::cap((max_mem << 20) + (max_mem << 19) + (64 << 20));
 
+    // The last resort, on a thread of its own: whatever the search is doing
+    // (one step that never comes back, a write nobody reads, an exit that
+    // waits on a lock), the process ends, with no cleanup, once its parent
+    // is gone, well past its time, or two seconds after it was asked to
+    // stop. Nothing below can keep it alive.
+    {
+        let parent = std::os::unix::process::parent_id();
+        let born = Instant::now();
+        let limit = timeout * 1.5 + 2.0;
+        std::thread::Builder::new()
+            .stack_size(64 << 10)
+            .spawn(move || {
+                let mut stopped: Option<Instant> = None;
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if STOP.load(Ordering::Relaxed) && stopped.is_none() {
+                        stopped = Some(Instant::now());
+                    }
+                    let orphan = std::os::unix::process::parent_id() != parent;
+                    let late = born.elapsed().as_secs_f64() > limit;
+                    let deaf = stopped.map_or(false, |t| t.elapsed() > Duration::from_secs(2));
+                    if orphan || late || deaf {
+                        const LAST: &[u8] = b"{\"done\":\"timeout\",\"steps\":0,\"found\":0}\n";
+                        unsafe {
+                            if !orphan {
+                                libc::write(1, LAST.as_ptr() as *const libc::c_void, LAST.len());
+                            }
+                            libc::_exit(0);
+                        }
+                    }
+                }
+            })
+            .expect("watchdog thread");
+    }
+
     let mut text = String::new();
     let read = if path == "-" {
         std::io::stdin().read_to_string(&mut text).map(|_| ())
@@ -183,7 +218,11 @@ fn main() {
                     "seconds": start.elapsed().as_secs_f64(),
                 })
                 .to_string());
-                std::process::exit(0);
+                // no cleanup: an exit handler could wait on the stuck step
+                unsafe { libc::_exit(0) }
+            }
+            if std::os::unix::process::parent_id() != parent {
+                unsafe { libc::_exit(0) }
             }
             continue;
         }

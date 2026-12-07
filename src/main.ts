@@ -28,6 +28,8 @@ written with --in-place or --out.
   --no-linear        do not have Canonical count uses: it then proposes terms
                      that use a variable more often than bend2 allows, and
                      bend2 refuses them one by one
+  --no-simp          no rewriting of an equation's sides with the equations
+                     at hand (premises, hypotheses, induction hypotheses)
   --in-place         write the filled holes back to the files
   --out PATH         write FILE.bend with its filled holes to PATH
   --json             the report as JSON
@@ -62,7 +64,7 @@ function args_parse(argv: string[]): Args {
   const a: Args = {
     file: "", holes: [], in_place: false, out: null, json: false, bend2: undefined, engine: undefined,
     solve: {
-      premises: [], only_premises: false, linear: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
+      premises: [], only_premises: false, linear: true, simp: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
     },
   };
@@ -93,6 +95,7 @@ function args_parse(argv: string[]): Args {
       case "--no-pairs": a.solve.pairs = false; break;
       case "--split-depth": a.solve.split_depth = number(0, true); break;
       case "--no-linear": a.solve.linear = false; break;
+      case "--no-simp": a.solve.simp = false; break;
       case "--in-place": a.in_place = true; break;
       case "--out": a.out = value(); break;
       case "--json": a.json = true; break;

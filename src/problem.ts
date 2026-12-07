@@ -73,7 +73,8 @@ function consumed(info: HoleInfo, t: HTerm, out: number[]): void {
 
 // Throws Unsupported when the goal is outside the fragment. `live`: bend2
 // counts uses at the hole (a hole in an erased position is free of that).
-export function problem_build(info: HoleInfo, opts: Options, live: boolean): Problem {
+// `spent`: the linear variables the term around the hole already consumes.
+export function problem_build(info: HoleInfo, opts: Options, live: boolean, spent?: Set<number>): Problem {
   const book = info.book;
   const tr = new Translator(book);
   tr.linear = opts.linear && live;
@@ -105,7 +106,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
         d.typ = tr.type(a.T, sc);
       }, (why) => notes.push(a.k + " is not used: its type has " + why));
     }
-    params.push(tr.linear ? IR.used(d, quantity(a.q)) : d);
+    params.push(tr.linear ? IR.used(d, spent?.has(i) === true && a.q.$ === "Lone" ? 0 : quantity(a.q)) : d);
   }
   tr.seeding = false;
 
