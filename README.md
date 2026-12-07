@@ -55,7 +55,8 @@ Earlier versions of this tool targeted Bend 3 and carried a hand port to Rust
 of [Canonical-min](https://github.com/chasenorman/Canonical-min), the
 simplified reference implementation, extended with case trees. That is gone:
 the real Canonical has reduction rules, a parallel search and better
-heuristics, and a port only had to be kept in step with it.
+heuristics, and a port only had to be kept in step with it. The Bend 3
+version is kept, unmaintained, on the `bend3` branch.
 
 ## Setup
 
