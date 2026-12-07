@@ -111,8 +111,8 @@ Each hole gets one of these statuses:
   shows bend2's last message);
 - `not found`: no term within the time (if bend2 refused some of the terms
   found along the way, the report says how many and shows the last message);
-- `unsupported`: the goal is outside the fragment below, or the hole sits
-  where bend2 infers a type and so has no goal;
+- `unsupported`: the hole sits where bend2 infers a type and so has no goal,
+  or bend2 itself cannot evaluate the goal;
 - `error`: bend2 does not reach the hole (the file fails before it).
 
 ## How it works
@@ -125,7 +125,10 @@ Each hole gets one of these statuses:
    refuses with the type it expected and the context it had, as terms. The
    def's left-hand side at the hole and the variables a `match` may still
    scrutinize there are rebuilt by walking the def's body as the checker does.
-3. **Problem.** Goal, context and the definitions they reach become one
+3. **`{==}` first.** A goal that is an equation is offered `{==}` before
+   any search: bend2 computes both sides itself, with its literals and its
+   native arithmetic, which the search's own evaluator only approximates.
+4. **Problem.** Goal, context and the definitions they reach become one
    Canonical problem (`src/translate.ts`, `src/problem.ts`):
    - a datatype is a type former and its constructors (with the datatype's
      parameters as arguments again: bend2 leaves them out of constructor
@@ -133,6 +136,17 @@ Each hole gets one of these statuses:
    - a def is a symbol with reduction rules, one per leaf of the tree of
      lambda-matches bend2 flattens its body to, so that `Nat.add(1n+p, b)`
      computes to `1n+Nat.add(p, b)` inside Canonical's unifier;
+   - a literal is a constant of its Base type: a `String` and a large `Nat`
+     unfold one layer at a time, as bend2's own literals do (`"abc"` is
+     `'a'` before `"bc"`), a `U32` or an `F32` stays closed (its 32
+     constructors are more than the unifier can hold);
+   - a template is a def like any other where it stands in a type, and the
+     search may use the ones the goal or the context names;
+   - a term with no form in Canonical's language (an equation between
+     functions, a rewrite or a match inside a term) is kept whole, as a
+     constant with the type of its position: the same term is the same
+     constant, so a hypothesis still matches the goal and a lemma still
+     takes it. Nothing of a goal is refused;
    - equality is `{a == b : T}` with `{==}` and bend2's rewrite `%e : P; body`
      as an eliminator; Base's `Equal.sym`, `Equal.trans` and `Equal.cong` come
      with rules saying they compute on `{==}`, which keeps the search from
@@ -148,7 +162,7 @@ Each hole gets one of these statuses:
      that variable, with the parameters before it as they are and the ones
      after it free. That is the recursive call bend2's termination check
      accepts, and it prints as one.
-4. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
+5. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
    (erased), linear, or `+` (any number of uses). The engine counts as bend2's
    checker does: an argument for a `-` parameter is dead and nothing in it is
    a use (types, the endpoints of an equality, a rewrite's motive, a
@@ -160,7 +174,7 @@ Each hole gets one of these statuses:
    sits in an erased position itself is searched without counting (the tool
    asks bend2: only where uses count does bend2 refuse the def's bare name
    for not being a smaller call).
-5. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
+6. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
    statement can also be split: on each variable a `match` may scrutinize
    there, and on each pair of them, the tool writes the `match` with a hole
    per case and fills the cases in order as holes of their own, bend2 saying
@@ -168,7 +182,7 @@ Each hole gets one of these statuses:
    (`--split-depth`). The strategies share the hole's time by rounds of
    growing slices (0.25 s, 1 s, 4 s, ...), so a quick proof by induction is
    not starved by a direct search that never ends.
-6. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
+7. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
    checks the whole file. A term is kept when the file checks, or when bend2
    only stops at a comparison that a hole still open blocks. That is also how
    a program meets its examples: defs below the hole that compute with it
@@ -212,25 +226,51 @@ tests/cases/program_spec.bend:5:3 in double: FILLED (0.05s, 3 searches, 22 candi
 - **One universe.** Every `Kind(q)` is one type of types for Canonical; bend2
   checks kinds on the way back.
 - **bend2 runs in-process.** If bend2 does not terminate on a file, neither
-  does the tool; bound it from outside when in doubt. Canonical runs as a
-  child process under `--timeout` and `--max-mem`.
+  does the tool; bound it from outside when in doubt. A hole's time is read
+  between bend2's checks, so a file that takes seconds to check overruns
+  `--timeout` by up to one check. Canonical runs as a child process under
+  `--timeout` and `--max-mem`: the search is asked to stop at the bound, and
+  the process ends by itself at one and a half times it.
 
-## The fragment
+## On BendHub
 
-Canonical sees: datatypes with parameters and their constructors (`Nat`,
-`Bool`, `List`, `Sigma` and tuples, user types), `Nat` literals up to 64,
-function types and lambdas, defs whose bodies are matches, lets and
-applications, equality with `{==}` and rewriting, `Empty`, quantities and
-kinds where they appear in types.
+Measured on 2026-12-07 with a random sample of 1,500 of the laws published
+on BendHub, each with its author's proof replaced by `?TODO` and the rest of
+its package as published, `--timeout 20`, bend2 at the released Base. 305 of
+them sit in files the released `bend` no longer checks; of the other 1,195:
 
-Outside it, and so `unsupported` when the goal needs them, or left opaque
-(used by type, without unfolding) when a def does: `U32`, `F32`, `Char` and
-`String` literals and operators (the types themselves are fine as opaque
-types), templates, `@unsafe` and foreign defs, rewrites inside a def's body
-other than Base's equality lemmas, equalities between functions, datatype
-families used as values. A hole where bend2 infers rather than checks has no
-goal. Case splits happen only at holes that are whole statements, on
-variables bend2 still lets a `match` scrutinize there.
+| | laws | filled |
+|---|---|---|
+| all | 1,195 | 556 (46.5%) |
+| the author's proof is `{==}` | 274 | 265 |
+| the author's proof is one line | 550 | 422 (76.7%) |
+| two to eight lines | 467 | 100 (21.4%) |
+| nine lines or more | 166 | 34 (20.5%) |
+
+More than half of the fills take under a second (median 0.8 s, nine in ten under
+7.2 s). 617 holes were not filled within the time, and 22 are in files that
+take bend2 itself longer than that to check. About half of the fills are
+`{==}`; the rest are an application of a lemma above the hole (often the
+author's own proof, to the letter) or a `match` with its cases filled.
+
+## What Canonical sees
+
+In full: datatypes with parameters and their constructors (`Nat`, `Bool`,
+`List`, `Sigma` and tuples, user types), function types and lambdas, defs
+whose bodies are matches, lets and applications (templates too), equality
+with `{==}` and rewriting, `Empty`, quantities and kinds where they appear in
+types, `Nat` and `String` literals.
+
+By type only, without looking inside: `U32` and `F32` literals and the native
+operators on them, `@unsafe` and foreign defs, defs whose bodies rewrite
+(other than Base's equality lemmas), and the terms kept whole (equations
+between functions, a match or a rewrite inside a term). The search can pass
+these around, match a hypothesis against them and give them to lemmas; what
+needs computing with them is left to bend2, through `{==}`.
+
+A hole where bend2 infers rather than checks has no goal. Case splits happen
+only at holes that are whole statements, on variables bend2 still lets a
+`match` scrutinize there.
 
 ## Tests
 
@@ -240,8 +280,9 @@ fills a copy of every file of `tests/cases/` in place, compares each hole's
 status with the expected one, and has bend2 check each filled file once more:
 induction on `Nat` and `List`, holes inside a body, a `law`, programs from
 examples, a user datatype, a hole in an imported file, a variable used twice,
-a split on two variables, an absurd hypothesis, a false goal (not found) and
-a goal outside the fragment. `bun run typecheck` (after `bun install`) type
+a split on two variables, an absurd hypothesis, a false goal (not found),
+literals of every kind, a template, terms kept whole, and a statement about
+machine words that needs more than the search finds (not found). `bun run typecheck` (after `bun install`) type
 checks `src/` against bend2's own types.
 
     bun tests/linear.ts

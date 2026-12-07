@@ -22,6 +22,7 @@ use canonical_compat::ir::{IRDecl, IRExpr};
 use canonical_core::core::Term;
 use canonical_core::prover::Prover;
 use canonical_core::search::RUN;
+use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -89,6 +90,8 @@ fn main() {
         std::process::exit(64)
     };
 
+    alloc::cap((max_mem << 20) + (max_mem << 19) + (64 << 20));
+
     let mut text = String::new();
     let read = if path == "-" {
         std::io::stdin().read_to_string(&mut text).map(|_| ())
@@ -98,12 +101,6 @@ fn main() {
     if let Err(e) = read {
         fail(&format!("cannot read {}: {}", path, e));
     }
-    let problem: IRDecl = match serde_json::from_str(&text) {
-        Ok(p) => p,
-        Err(e) => fail(&format!("not a Canonical problem: {}", e)),
-    };
-    drop(text);
-
     // Canonical reports a malformed problem (an undeclared name, a symbol not
     // fully applied) by panicking; so does its stack guard.
     std::panic::set_hook(Box::new(|info| {
@@ -131,6 +128,15 @@ fn main() {
     let worker = std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
+            // A term nests as deep as its largest literal: no depth limit,
+            // on this thread's stack. The problem is leaked with the rest.
+            let mut de = serde_json::Deserializer::from_str(&text);
+            de.disable_recursion_limit();
+            let problem = match IRDecl::deserialize(&mut de).and_then(|p| de.end().map(|_| p)) {
+                Ok(p) => p,
+                Err(e) => fail(&format!("not a Canonical problem: {}", e)),
+            };
+            std::mem::forget(text);
             let (decl, tokens) = problem.to_problem();
             if ai {
                 canonical_core::ai::start(&tokens);
@@ -162,9 +168,23 @@ fn main() {
 
     let parent = std::os::unix::process::parent_id();
     let mut reason = "";
+    let mut asked: Option<Instant> = None;
     while !FINISHED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(5));
         if !reason.is_empty() {
+            // The search reads RUN between steps; a step that does not come
+            // back (a unification that never ends) would hold the process
+            // past its bound.
+            if asked.map_or(false, |t| t.elapsed() > Duration::from_secs(1)) {
+                say(&serde_json::json!({
+                    "done": reason,
+                    "steps": 0,
+                    "found": FOUND.load(Ordering::Relaxed),
+                    "seconds": start.elapsed().as_secs_f64(),
+                })
+                .to_string());
+                std::process::exit(0);
+            }
             continue;
         }
         if STOP.load(Ordering::Relaxed) {
@@ -179,6 +199,7 @@ fn main() {
         }
         if !reason.is_empty() {
             RUN.store(false, Ordering::Relaxed);
+            asked = Some(Instant::now());
         }
     }
     let steps = worker.join().unwrap_or(0);

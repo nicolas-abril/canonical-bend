@@ -1,6 +1,6 @@
 [package]
 name = "canonical-engine"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Runs Canonical (Chase Norman's type inhabitation solver) on a problem in its JSON IR and streams the terms it finds"
 license = "MIT"
@@ -12,7 +12,8 @@ license = "MIT"
 [dependencies]
 canonical-core = { git = "https://github.com/nicolas-abril/Canonical", rev = "f0d3ec57daba330c2cd7cb15d3e3851ffb86029a", default-features = false }
 canonical-compat = { git = "https://github.com/nicolas-abril/Canonical", rev = "f0d3ec57daba330c2cd7cb15d3e3851ffb86029a", default-features = false }
-serde_json = "1.0"
+serde = "1.0"
+serde_json = { version = "1.0", features = ["unbounded_depth"] }
 rayon = "1.10.0"
 mimalloc = "0.1.43"
 libc = "0.2"

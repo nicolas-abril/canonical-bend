@@ -1079,6 +1079,7 @@ dependencies = [
  "libc",
  "mimalloc",
  "rayon",
+ "serde",
  "serde_json",
 ]
 

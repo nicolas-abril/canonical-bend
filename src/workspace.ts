@@ -133,7 +133,18 @@ export class Workspace {
       return { book, tlds, err: null, fail: null };
     } catch (e) {
       if (is_err(e)) {
-        return { book, tlds, err: e, fail: B.err_show(e) };
+        // printing an error normalizes its terms, which can itself be too
+        // deep (a goal with Nat.pow(2n, 32n) in it)
+        let fail: string;
+        try {
+          fail = B.err_show(e);
+        } catch (x) {
+          if (!(x instanceof RangeError)) {
+            throw x;
+          }
+          fail = "Error: bend2 stops here, at a term too deep to print";
+        }
+        return { book, tlds, err: e, fail };
       }
       if (e instanceof RangeError) {
         return { book, tlds, err: null, fail: "bend2 ran out of stack checking the file" };

@@ -77,6 +77,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
   const book = info.book;
   const tr = new Translator(book);
   tr.linear = opts.linear && live;
+  tr.depth = info.bnd.length;
   const notes: string[] = [];
 
   // the context: a variable the source cannot name still appears in types
@@ -93,6 +94,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
   }
 
   tr.seeding = true;
+  tr.lossy = true;
   const goal = tr.type(info.goal, sc);
   const params: IR.IRDecl[] = [];
   for (const [i, a] of info.vars) {
@@ -147,8 +149,12 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
     }
   }
 
+  tr.lossy = false;
+
   // premises: the defs the goal and the context name, the equality lemmas,
-  // the defs above the hole outside Base, and the ones asked for
+  // the defs above the hole outside Base, and the ones asked for (a
+  // template only if the goal or the context names it: its calls are for
+  // types, a live one needs closed ~ arguments)
   const premises = new Set<Name>(tr.mentioned);
   for (const k of EQUALS) {
     if (book.tlds[k]?.$ === "Def") {
@@ -162,7 +168,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
   if (!opts.only_premises) {
     for (const k of Object.keys(book.tlds)) {
       const t = book.tlds[k];
-      if (t.$ === "Def" && t.b !== true && t.v !== null && !k.includes("~")) {
+      if (t.$ === "Def" && t.b !== true && t.v !== null && t.x === 0 && !k.includes("~")) {
         premises.add(k);
       }
     }
@@ -178,7 +184,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean): Pro
   premises.delete(info.def);
   for (const k of premises) {
     const t = book.tlds[k];
-    if (t.$ === "Def" && t.u !== true && t.x === 0 && (t.v !== null || t.b === true)) {
+    if (t.$ === "Def" && t.u !== true && (t.x === 0 || tr.mentioned.has(k)) && (t.v !== null || t.b === true)) {
       tr.premise(k);
     }
   }
@@ -261,6 +267,17 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
         case "ctr": return lt({ $: "Ctr", k: g.key, x: args().slice(g.np) });
       }
     }
+    const l = p.tr.lits.get(s.head);
+    if (l !== undefined) {
+      return lt({ $: "Lit", k: l.lit.k, v: l.lit.v });
+    }
+    const o = p.tr.opqs.get(s.head);
+    if (o !== undefined) {
+      if (!o.spelled) {
+        throw new Unsupported("a term with no spelling at the hole");
+      }
+      return B.term_lower(o.tm, bnd.length);
+    }
     switch (s.head) {
       case TYPE: return lt({ $: "Typ", g: { $: "Qua", q: B.Lone() } });
       case QUANT: return lt({ $: "Qnt" });
@@ -302,7 +319,10 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
   try {
     const top = lam(IR.expr(term, p.binders.map((k) => IR.decl(k))), env, info.bnd.slice());
     const text = B.term_show(top, stmt ? -1 : 2, info.bnd.slice(), info.file);
-    return /[\^~]|\?/.test(text) ? null : text;
+    // a name the source cannot write (an unnamed local, a template's
+    // instance), or a hole, outside the literals
+    const bare = text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)+'/g, '""');
+    return /[\^?]|\w~|~\d/.test(bare) ? null : text;
   } catch (e) {
     if (e instanceof Unsupported) {
       return null;

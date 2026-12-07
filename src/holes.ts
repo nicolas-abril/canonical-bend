@@ -79,7 +79,7 @@ export function probe(checked: Checked): Probe {
     return { ok: false, status: "error", why: checked.fail ?? "bend2 never checks the hole (it is not inside a def's body)" };
   }
   if (typeof e.obs !== "object" || e.obs.$ !== "Hol" || e.obs.k !== MARK) {
-    return { ok: false, status: "error", why: "bend2 stops before the hole:\n" + B.err_show(e) };
+    return { ok: false, status: "error", why: "bend2 stops before the hole:\n" + (checked.fail ?? "") };
   }
   if (typeof e.exp === "string") {
     return { ok: false, status: "unsupported", why: "bend2 has no goal for the hole (it sits where a type is inferred: annotate it)" };

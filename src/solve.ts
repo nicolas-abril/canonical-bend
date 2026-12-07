@@ -12,6 +12,10 @@
 // round, so a quick proof by induction is not starved by a direct search
 // that never ends, nor the reverse. What a round settles is kept.
 //
+// Before any search, a goal that is an equation is offered {==}: bend2
+// computes both sides itself, with its literals and its native arithmetic,
+// which the search's own evaluator only approximates.
+//
 // Every term kept was spliced into the file and accepted by bend2.
 
 import * as fs from "node:fs";
@@ -62,6 +66,7 @@ type State = {
   skips: number;         // terms of the last search with no spelling
   solution: string | null;
   dead: boolean;
+  refl: boolean;         // {==} was offered
   exhausted: boolean;
   tried: number;
   refused: Set<string>;
@@ -112,25 +117,53 @@ export class Solver {
     const bnd = B.ctx_scope(e.ctx);
     const has = (x: Err["exp"] | undefined): boolean =>
       x !== undefined && typeof x !== "string" && B.expr_show(e.bok, x, bnd, e.spn?.file).includes(TODO);
-    return has(e.exp) || has(e.obs);
+    try {
+      return has(e.exp) || has(e.obs);
+    } catch (x) {
+      // too deep to print: not known to be about a hole
+      if (x instanceof RangeError) {
+        return false;
+      }
+      throw x;
+    }
   }
 
   // Whether bend2 takes `text` at the site: the file checks; or it stops at
   // a comparison a hole still open blocks (a def below the hole computes with
   // the hole's def, as a program's examples do); or it stops at an error
   // that is not about holes and was there before.
-  private async accept(site: Site, st: State, text: string): Promise<boolean> {
+  //
+  // `past`: only if bend2 got past the text (the file checks, or it stops
+  // further down): a comparison a hole blocks at the text itself says
+  // nothing of it.
+  private async accept(site: Site, st: State, text: string, past: boolean = false): Promise<boolean> {
+    this.tick();
     const c = await this.ws.check_with(this.file, site.pre + text + site.post);
     if (c.fail === null) {
       return true;
+    }
+    if (past) {
+      const at = c.err?.spn;
+      const here = st.baseline.err?.spn;
+      return c.err !== null && this.open(c.err) && at !== undefined && here !== undefined
+        && at.file.ns === here.file.ns && at.beg >= site.pre.length + text.length;
     }
     if (c.err !== null && this.open(c.err)) {
       return true;
     }
     const b = st.baseline.err;
+    const same = (x: Err, y: Err): boolean => {
+      try {
+        return B.err_show({ ...x, spn: undefined }) === B.err_show({ ...y, spn: undefined });
+      } catch (z) {
+        if (z instanceof RangeError) {
+          return false;
+        }
+        throw z;
+      }
+    };
     if (b !== null && c.err !== null && !this.open(b) && b.def === c.err.def && b.def !== st.def
-      && b.spn !== undefined && c.err.spn !== undefined && b.spn.file.ns === c.err.spn.file.ns
-      && B.err_show({ ...b, spn: undefined }) === B.err_show({ ...c.err, spn: undefined })) {
+      && b.spn !== undefined && c.err.spn !== undefined && b.spn.file.ns === c.err.spn.file.ns && same(b, c.err)) {
       return true;
     }
     this.last_refusal = c.fail;
@@ -141,12 +174,14 @@ export class Solver {
     const key = site.pre + "\u0000" + site.post;
     let st = this.states.get(key);
     if (st === undefined) {
+      this.tick();
       const mark = await this.ws.check_with(this.file, site.pre + "?" + MARK + site.post);
       const pr = probe(mark);
+      this.tick();
       const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, exhausted: false, tried: 0, refused: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, exhausted: false, tried: 0, refused: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -155,6 +190,7 @@ export class Solver {
         // bend2 refuses the def's own name for not being a smaller call
         // (in an erased position it goes on to compare types).
         if (this.o.linear) {
+          this.tick();
           const e = (await this.ws.check_with(this.file, site.pre + B.name_show(info.file, info.def) + site.post)).err;
           st.live = e !== null && typeof e.exp === "string" && e.exp.startsWith("a call smaller than")
             && e.def === info.def && e.spn !== undefined && e.spn.beg === mark.err?.spn?.beg;
@@ -162,10 +198,16 @@ export class Solver {
         try {
           st.problem = problem_build(info, this.o, st.live);
         } catch (e) {
-          if (!(e instanceof Unsupported)) {
+          // what is left to refuse: a goal bend2 itself cannot evaluate
+          if (e instanceof Unsupported) {
+            st.problem = e;
+          } else if (e instanceof RangeError) {
+            st.problem = new Unsupported("a term too deep to read");
+          } else if (typeof e === "object" && e !== null && (e as { $?: string }).$ === "Err") {
+            st.problem = new Unsupported("a term bend2 cannot evaluate");
+          } else {
             throw e;
           }
-          st.problem = e;
           st.exhausted = true;
         }
         this.log("  uses " + (st.live ? "are counted" : this.o.linear ? "are not counted here" : "are left to bend2"));
@@ -324,8 +366,30 @@ export class Solver {
       return st.solution;
     }
     const info = st.probe.info;
-    this.log("hole in " + B.name_show(info.file, info.def) + " (depth " + String(depth) + "): "
-      + B.expr_show(info.book, info.goal, info.bnd.slice(), info.file));
+    if (this.o.verbose) {
+      let goal = "a goal too deep to print";
+      try {
+        goal = B.expr_show(info.book, info.goal, info.bnd.slice(), info.file);
+      } catch {}
+      this.log("hole in " + B.name_show(info.file, info.def) + " (depth " + String(depth) + "): " + goal);
+    }
+    if (!st.refl) {
+      st.refl = true;
+      let eq = false;
+      try {
+        eq = B.term_force(B.term_wnf(info.book, info.goal)).$ === "Eql";
+      } catch {}
+      if (eq) {
+        // not one of the search's candidates unless it is the answer
+        this.log("    first: {==}");
+        if (await this.accept(site, st, "{==}", true)) {
+          this.candidates += 1;
+          st.solution = "{==}";
+          return st.solution;
+        }
+        st.refused.add("{==}");
+      }
+    }
     if (st.splits === null) {
       st.splits = depth < this.o.split_depth && is_stmt(site) ? this.splits(site, st, info) : [];
     }
@@ -393,8 +457,8 @@ export class Solver {
       }
       timed_out = true;
     }
-    const st = await this.state(site);
-    term = term ?? st.solution;
+    const st = this.states.get(site.pre + "\u0000" + site.post);
+    term = term ?? st?.solution ?? null;
     const done = (status: Status, message: string | null): Report => ({
       status, term, message,
       seconds: (performance.now() - start) / 1000,
@@ -402,6 +466,9 @@ export class Solver {
     });
     if (term !== null) {
       return done("filled", null);
+    }
+    if (st === undefined) {
+      return done("not found", "bend2 did not get to the hole within " + String(this.o.timeout) + "s");
     }
     if (!st.probe.ok) {
       return done(st.probe.status, st.probe.why);

@@ -33,7 +33,10 @@ const CASES: Array<[string, string[], string[], number?]> = [
   ["pair_split", ["filled"], ["--split-depth", "1"]],
   ["absurd", ["filled"], []],
   ["false_goal", ["not found"], ["--timeout", "3"]],
-  ["unsupported", ["unsupported"], []],
+  ["literals", ["filled", "filled", "filled", "filled", "filled", "filled"], []],
+  ["template", ["filled", "filled"], []],
+  ["opaque", ["filled", "filled", "filled"], []],
+  ["word_goal", ["not found"], ["--timeout", "3"]],
 ];
 
 const B = await import(path.join(BEND, "bend.ts"));

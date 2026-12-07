@@ -6,6 +6,15 @@
 // leaves them out of the term), and a def's reduction rules are read off its
 // flattened body, the tree of lambdas and lambda-matches bend2 checks.
 //
+// Nothing of a goal is refused. A literal (a U32, an F32, a String, a Nat
+// too large to spell as successors) is a constant that unfolds one layer, as
+// bend2's own lit_step unfolds it; a template is a def like any other where
+// it stands in a type; and a term with no counterpart in the IR (a rewrite
+// or a match inside a term, a function where the IR's arities have none) is
+// an opaque constant, the same one wherever the same term comes back. The
+// search then works around what it cannot look into, and bend2 has the last
+// word on every candidate anyway.
+//
 // Canonical has one universe, so every Kind(q) is the one type of types
 // (%Type) here; bend2 checks kinds when a candidate is spliced back into the
 // file. Quantities do go along (the engine counts uses, see ir.ts): each
@@ -105,8 +114,10 @@ function specials(linear: boolean): IR.IRDecl[] {
   const b = () => dead(IR.decl("b", IR.atom("T")));
   const eq = (x: string, y: string) => IR.spine(EQ, [IR.atom("T"), IR.atom(x), IR.atom(y)]);
   return [
-    IR.decl(TYPE),
-    IR.decl(QUANT),
+    // one universe: the type of types is a type, and so is Quant (an
+    // equation between types, or a lemma at A := Type, needs them typed)
+    IR.decl(TYPE, IR.atom(TYPE)),
+    IR.decl(QUANT, IR.atom(TYPE)),
     IR.decl(PI),
     IR.decl(MIN),
     ...QUAS.map((q) => IR.decl(q, IR.atom(QUANT))),
@@ -131,7 +142,14 @@ function specials(linear: boolean): IR.IRDecl[] {
   ];
 }
 
-export type Limits = { globals: number; rules: number; nat: number; ctrs: number };
+export type Limits = { globals: number; rules: number; nat: number; ctrs: number; chain: number; text: number };
+
+// A literal as a constant; `open`: it unfolds one layer (lit_step).
+export type Literal = { name: string; lit: Extract<HTerm, { $: "Lit" }>; decl: IR.IRDecl; open: boolean; done: boolean };
+
+// A term kept whole. `spelled`: it stands where the hole's own variables
+// are the only ones in scope, so it can be written back as it is.
+export type Opaque = { name: string; tm: HTerm; decl: IR.IRDecl; spelled: boolean; why: string };
 
 export class Translator {
   readonly globals = new Map<string, Global>();
@@ -141,10 +159,22 @@ export class Translator {
   seeding = false;
   // whether binders carry their quantities to the engine
   linear = false;
+  // literals and opaque terms, by IR name
+  readonly lits = new Map<string, Literal>();
+  readonly opqs = new Map<string, Opaque>();
+  // while on, a term outside the IR is kept as an opaque constant instead
+  // of refusing what holds it (the goal and the context: their variables
+  // are the hole's); `depth` is the depth of the hole's scope
+  lossy = false;
+  depth = 0;
+  private opq_keys = new Map<string, Opaque>();
   private work: Global[] = [];
+  private lit_work: Literal[] = [];
   private pats = 0;
 
-  constructor(readonly book: Book, readonly lim: Limits = { globals: 400, rules: 64, nat: 64, ctrs: 24 }) {}
+  // nat: the largest Nat written as successors; chain: the largest that
+  // unfolds at all; text: the longest String that unfolds
+  constructor(readonly book: Book, readonly lim: Limits = { globals: 400, rules: 64, nat: 64, ctrs: 24, chain: 512, text: 64 }) {}
 
   wnf(t: HTerm): HTerm {
     return B.term_force(B.term_wnf(this.book, t));
@@ -190,9 +220,6 @@ export class Translator {
     if (tld === undefined || tld.$ !== "Def") {
       return no("an unknown name (" + B.name_key(key) + ")");
     }
-    if (tld.x > 0) {
-      return no("a template (" + B.name_key(key) + ")");
-    }
     if (this.seeding) {
       this.mentioned.add(key);
     }
@@ -224,6 +251,50 @@ export class Translator {
     const adt = this.book.tlds[ctr.f];
     this.adt(ctr.f);
     return this.global("ctr", key, ctr.T, adt.n);
+  }
+
+  // A literal, as a constant of its Base type.
+  lit(h: Extract<HTerm, { $: "Lit" }>): Literal {
+    const name = "'" + h.k + ":" + (h.k === "String" ? JSON.stringify(h.v) : String(h.v));
+    let l = this.lits.get(name);
+    if (l === undefined) {
+      // a word stays closed: its 32 constructors, each with its length as
+      // an index, are more than the engine's unifier can hold ({==} is
+      // offered first for what bend2 can simply compute)
+      const open = h.k === "String" ? [...h.v].length <= this.lim.text : h.k === "Nat" && h.v <= this.lim.chain;
+      l = { name, lit: h, decl: IR.decl(name, IR.atom(this.adt(h.k).name)), open, done: false };
+      this.lits.set(name, l);
+      this.lit_work.push(l);
+    }
+    return l;
+  }
+
+  // A term the IR has no form for, as a constant: the same term (up to the
+  // names of its binders) is the same constant.
+  // Where the hole's own variables are all that is in scope, it has the
+  // type of its position (T), so that the search can pass it to a lemma.
+  private opaque(tm: HTerm, T: HTerm, sc: Scope, why: string): IR.IRSpine {
+    let key: string;
+    try {
+      key = B.term_key(B.term_lower(tm, sc.d));
+    } catch {
+      return no(why);
+    }
+    let o = this.opq_keys.get(key);
+    if (o === undefined) {
+      const name = "'opaque:" + String(this.opqs.size);
+      o = { name, tm, decl: IR.decl(name), spelled: sc.d === this.depth, why };
+      this.opq_keys.set(key, o);
+      this.opqs.set(name, o);
+      this.notes.push("a term is kept whole (" + why + ")");
+      if (o.spelled) {
+        const decl = o.decl;
+        this.guard(() => {
+          decl.typ = this.type(T, sc);
+        }, () => {});
+      }
+    }
+    return IR.spine(o.name);
   }
 
   // A def the search may apply: its type is translated too.
@@ -268,13 +339,33 @@ export class Translator {
         }, (why) => this.notes.push(g.name + " does not unfold here: " + why));
       }
       g.done = true;
+      this.literals();
+    }
+    this.literals();
+  }
+
+  // The unfolding of every literal reached so far: one layer, which names
+  // the literal below it (a String's tail, a Nat's predecessor).
+  private literals(): void {
+    while (this.lit_work.length > 0) {
+      const l = this.lit_work.shift() as Literal;
+      if (l.open) {
+        this.guard(() => {
+          const rhs = this.spine(B.lit_step(l.lit), this.wnf(B.ADT(l.lit.k, [])), scope_nil());
+          l.decl.equations = [{ lhs: IR.spine(l.name), rhs, is_redex: false, speculative: true }];
+        }, (why) => this.notes.push(l.name + " does not unfold here: " + why));
+      }
+      l.done = true;
     }
   }
 
   // The definitions of the problem: the built-in symbols, then the globals.
   lets(): IR.IRDecl[] {
     this.process();
-    return specials(this.linear).concat([...this.globals.values()].map((g) => g.decl));
+    return specials(this.linear).concat(
+      [...this.globals.values()].map((g) => g.decl),
+      [...this.lits.values()].map((l) => l.decl),
+      [...this.opqs.values()].map((o) => o.decl));
   }
 
   // Runs f; a term outside the fragment, or one bend2 itself refuses to
@@ -377,6 +468,34 @@ export class Translator {
   // tm, not a function, as a head applied to its arguments; T is its type in
   // weak head normal form (read only where the term does not say its own).
   spine(tm: HTerm, T: HTerm, sc: Scope): IR.IRSpine {
+    if (!this.lossy) {
+      return this.spine_strict(tm, T, sc);
+    }
+    try {
+      return this.spine_strict(tm, T, sc);
+    } catch (e) {
+      if (e instanceof Unsupported) {
+        // one step of bend2's evaluation may leave a term that has a form
+        // (a polymorphic function applied past its own arity)
+        try {
+          const w = this.wnf(tm);
+          if (B.term_key(B.term_lower(w, sc.d)) !== B.term_key(B.term_lower(tm, sc.d))) {
+            return this.spine_strict(w, T, sc);
+          }
+        } catch {}
+        return this.opaque(tm, T, sc, e.why);
+      }
+      if (typeof e === "object" && e !== null && (e as { $?: string }).$ === "Err") {
+        return this.opaque(tm, T, sc, "bend2 cannot evaluate it");
+      }
+      if (e instanceof RangeError) {
+        return this.opaque(tm, T, sc, "it is too deep");
+      }
+      throw e;
+    }
+  }
+
+  private spine_strict(tm: HTerm, T: HTerm, sc: Scope): IR.IRSpine {
     const [h, xs] = this.unapply(tm);
     switch (h.$) {
       case "Var": {
@@ -389,10 +508,11 @@ export class Translator {
       case "Ref": {
         const tld = this.book.tlds[h.k];
         if (tld !== undefined && tld.$ === "ADT") {
-          if (tld.n !== 0 || xs.length !== 0) {
+          if (xs.length !== tld.n) {
             return no("a datatype family as a value");
           }
-          return IR.spine(this.adt(h.k).name);
+          const a = this.adt(h.k);
+          return this.apply(a.name, a.ty, a.shape, xs, sc);
         }
         const g = this.def(h.k);
         return this.apply(g.name, g.ty, g.shape, xs, sc);
@@ -457,13 +577,10 @@ export class Translator {
         return this.apply(g.name, g.ty, g.shape, [...T.x, ...h.x], sc);
       }
       case "Lit": {
-        if (h.k !== "Nat") {
-          return no("a " + h.k + " literal");
+        if (h.k === "Nat" && h.v <= this.lim.nat) {
+          return this.spine(B.lit_step(h), T, sc);
         }
-        if (h.v > this.lim.nat) {
-          return no("a Nat literal above " + String(this.lim.nat));
-        }
-        return this.spine(B.lit_step(h), T, sc);
+        return IR.spine(this.lit(h).name);
       }
       case "Rfl": {
         if (T.$ !== "Eql") {
