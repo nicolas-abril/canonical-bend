@@ -1,0 +1,275 @@
+// One hole as a Canonical problem, and a Canonical term back as Bend source.
+//
+// The problem is a declaration whose type is the goal. Its params are the
+// hole's local variables, the induction hypotheses the hole may use and the
+// goal's own binders; its lets are the definitions in scope: datatypes,
+// constructors, equality, and the defs, each with its reduction rules and,
+// if it is a premise, its type.
+
+import { B, type HTerm, type LTerm, type Name } from "./bend.ts";
+import { sub_vars, visible, type HoleInfo } from "./holes.ts";
+import * as IR from "./ir.ts";
+import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, scope_nil, type Scope } from "./translate.ts";
+
+export type Options = {
+  premises: string[];       // --premise
+  only_premises: boolean;   // --only-premises
+};
+
+// A recursive call of the hole's def that bend2's descent accepts: the
+// columns before `col` passed as they are, the variable y (a strict part of
+// that column's pattern) in its place, the parameters after it free.
+export type IH = { name: string; prefix: HTerm[]; y: HTerm };
+
+export type Problem = {
+  decl: IR.IRDecl;
+  tr: Translator;
+  locals: Map<string, number>;   // a local's IR name to its context index
+  ihs: Map<string, IH>;
+  binders: string[];             // the IR names of the goal's own binders
+  notes: string[];
+};
+
+const EQUALS = ["Equal.sym", "Equal.trans", "Equal.cong"];
+
+function premise_key(info: HoleInfo, name: string): Name | null {
+  if (info.book.tlds[name]?.$ === "Def") {
+    return name;
+  }
+  for (const k of Object.keys(info.book.tlds)) {
+    if (info.book.tlds[k].$ === "Def" && (B.name_show(info.file, k) === name || B.name_key(k) === name)) {
+      return k;
+    }
+  }
+  return null;
+}
+
+// Throws Unsupported when the goal is outside the fragment.
+export function problem_build(info: HoleInfo, opts: Options): Problem {
+  const book = info.book;
+  const tr = new Translator(book);
+  const notes: string[] = [];
+
+  // the context: a variable the source cannot name still appears in types
+  let sc: Scope = scope_nil(info.bnd.length);
+  const locals = new Map<string, number>();
+  for (const [i, a] of info.vars) {
+    let name = visible(info, i) ? a.k : "~" + String(i);
+    for (let n = 1; sc.names.has(name); n++) {
+      name = a.k + String(n);
+    }
+    sc.vars.set(i, { name, ty: a.T, shape: tr.shape(a.T, info.bnd.length) });
+    sc.names.add(name);
+    locals.set(name, i);
+  }
+
+  tr.seeding = true;
+  const goal = tr.type(info.goal, sc);
+  const params: IR.IRDecl[] = [];
+  for (const [i, a] of info.vars) {
+    const name = (sc.vars.get(i) as { name: string }).name;
+    const d = IR.decl(name);
+    if (visible(info, i)) {
+      tr.guard(() => {
+        d.typ = tr.type(a.T, sc);
+      }, (why) => notes.push(a.k + " is not used: its type has " + why));
+    }
+    params.push(d);
+  }
+  tr.seeding = false;
+
+  // induction hypotheses
+  const ihs = new Map<string, IH>();
+  const tld = info.tld;
+  if (tld !== null && info.cols !== null && tld.u !== true) {
+    const cols = info.cols;
+    const plain = (t: HTerm): boolean => {
+      const s = B.term_strip(t);
+      return s.$ === "Var" ? visible(info, s.i) : s.$ === "Ctr" && s.x.every(plain);
+    };
+    for (let j = 0; j < cols.length && j < info.qs.length; j++) {
+      if (info.qs[j].$ !== "None" && cols.slice(0, j).every(plain)) {
+        for (const y of sub_vars(cols[j])) {
+          if (!visible(info, y.i)) {
+            continue;
+          }
+          tr.guard(() => {
+            const prefix = cols.slice(0, j);
+            const dom = B.tele_head(book, B.tele_fill(book, tld.T, prefix, info.ctx), info.ctx).A;
+            const yT = (sc.vars.get(y.i) as { ty: HTerm }).ty;
+            if (!B.term_compare("LE", book, yT, dom, info.bnd.length)) {
+              return;
+            }
+            const name = "%ih" + String(ihs.size);
+            const typ = tr.type(B.tele_fill(book, tld.T, prefix.concat([y]), info.ctx), sc);
+            params.push(IR.decl(name, typ));
+            ihs.set(name, { name, prefix, y });
+          }, (why) => notes.push("no induction hypothesis on " + y.k + ": " + why));
+        }
+      }
+    }
+  }
+
+  // premises: the defs the goal and the context name, the equality lemmas,
+  // the defs above the hole outside Base, and the ones asked for
+  const premises = new Set<Name>(tr.mentioned);
+  for (const k of EQUALS) {
+    if (book.tlds[k]?.$ === "Def") {
+      premises.add(k);
+    }
+  }
+  // from an Empty in the context, anything
+  if (tr.globals.has("@Empty") && book.tlds["Empty.absurd"]?.$ === "Def") {
+    premises.add("Empty.absurd");
+  }
+  if (!opts.only_premises) {
+    for (const k of Object.keys(book.tlds)) {
+      const t = book.tlds[k];
+      if (t.$ === "Def" && t.b !== true && t.v !== null && !k.includes("~")) {
+        premises.add(k);
+      }
+    }
+  }
+  for (const p of opts.premises) {
+    const k = premise_key(info, p);
+    if (k === null) {
+      notes.push("premise " + p + " is not a def in scope");
+    } else {
+      premises.add(k);
+    }
+  }
+  premises.delete(info.def);
+  for (const k of premises) {
+    const t = book.tlds[k];
+    if (t.$ === "Def" && t.u !== true && t.x === 0 && (t.v !== null || t.b === true)) {
+      tr.premise(k);
+    }
+  }
+
+  const lets = tr.lets();
+  const decl = IR.decl("goal", { params: params.concat(goal.params), lets, spine: goal.spine });
+  return { decl, tr, locals, ihs, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
+}
+
+// Printing
+// --------
+
+type Bound = { k: Name; i: number };
+
+function lt(t: object): LTerm {
+  return t as LTerm;
+}
+
+// The names a binder must not take at the hole: everything the file can
+// name, so that no global is captured.
+export function names_taken(info: HoleInfo): Set<string> {
+  const out = new Set<string>();
+  for (const k of Object.keys(info.book.tlds)) {
+    out.add(B.name_show(info.file, k));
+  }
+  for (const k of Object.keys(info.book.ctrs)) {
+    out.add(B.name_show(info.file, k));
+  }
+  return out;
+}
+
+// A term Canonical found, as Bend source for the hole: a statement when
+// `stmt`, else an expression that can stand anywhere. Null when the term has
+// no spelling at the hole.
+export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, term: IR.IRSpine, stmt: boolean): string | null {
+  const fresh = (base: string, bnd: Name[]): string => {
+    const b = /^[A-Za-z][A-Za-z0-9_]*$/.test(base) ? base : "x";
+    let name = b;
+    for (let n = 1; bnd.includes(name) || taken.has(name); n++) {
+      name = b + String(n);
+    }
+    return name;
+  };
+
+  const lam = (e: IR.IRExpr, env: Map<string, Bound>, bnd: Name[]): LTerm => {
+    if (e.params.length === 0) {
+      return go(e.spine, env, bnd);
+    }
+    const env2 = new Map(env);
+    const bnd2 = bnd.slice();
+    const ks: Bound[] = [];
+    for (const q of e.params) {
+      const b = { k: fresh(q.name, bnd2), i: bnd2.length };
+      env2.set(q.name, b);
+      bnd2.push(b.k);
+      ks.push(b);
+    }
+    return ks.reduceRight((f, b) => lt({ $: "Lam", k: b.k, i: b.i, f }), go(e.spine, env2, bnd2));
+  };
+
+  const app = (f: LTerm, xs: LTerm[]): LTerm => xs.reduce((g, x) => lt({ $: "App", f: g, x }), f);
+
+  const go = (s: IR.IRSpine, env: Map<string, Bound>, bnd: Name[]): LTerm => {
+    const arg = (j: number): LTerm => lam(s.args[j], env, bnd);
+    const args = (): LTerm[] => s.args.map((_, j) => arg(j));
+    const b = env.get(s.head);
+    if (b !== undefined) {
+      return app(lt({ $: "Var", k: b.k, i: b.i }), args());
+    }
+    const ih = p.ihs.get(s.head);
+    if (ih !== undefined) {
+      const pre = ih.prefix.concat([ih.y]).map((c) => B.term_lower(c, bnd.length));
+      return app(lt({ $: "Ref", k: info.def }), pre.concat(args()));
+    }
+    const g = p.tr.globals.get(s.head);
+    if (g !== undefined) {
+      switch (g.kind) {
+        case "def": return app(lt({ $: "Ref", k: g.key }), args());
+        case "adt": return lt({ $: "ADT", k: g.key, x: args(), r: [] });
+        case "ctr": return lt({ $: "Ctr", k: g.key, x: args().slice(g.np) });
+      }
+    }
+    switch (s.head) {
+      case TYPE: return lt({ $: "Typ", g: { $: "Qua", q: B.Lone() } });
+      case QUANT: return lt({ $: "Qnt" });
+      case MIN: return lt({ $: "Min", a: arg(0), b: arg(1) });
+      case EQ: return lt({ $: "Eql", T: arg(0), a: arg(1), b: arg(2) });
+      case REFL: return lt({ $: "Rfl" });
+      case PI: {
+        const q = s.args[1].params[0];
+        const k = fresh(q.name, bnd);
+        const env2 = new Map(env).set(q.name, { k, i: bnd.length });
+        return lt({ $: "All", q: B.Lone(), k, i: bnd.length, A: arg(0), B: go(s.args[1].spine, env2, bnd.concat([k])) });
+      }
+      case RW: {
+        // %e : P; body: the motive binds "_" for the equation's right side
+        const P = s.args[4];
+        const env2 = new Map(env).set(P.params[0].name, { k: "_", i: bnd.length });
+        const body = go(P.spine, env2, bnd.concat(["_", ""]));
+        const motive = lt({ $: "Lam", k: "_", i: bnd.length, f: lt({ $: "Lam", k: "", i: bnd.length + 1, f: body }) });
+        // bend2 infers the equation's type: a rewrite or a {==} there has
+        // none to infer, and is annotated
+        const eh = s.args[3].spine.head;
+        const e = eh === RW || eh === REFL ? lt({ $: "Ann", x: arg(3), T: lt({ $: "Eql", T: arg(0), a: arg(1), b: arg(2) }) }) : arg(3);
+        return lt({ $: "Rwt", e, p: motive, f: arg(5) });
+      }
+      default: {
+        const q = QUAS.indexOf(s.head);
+        if (q >= 0) {
+          return lt({ $: "Qua", q: [B.None(), B.Lone(), B.Many()][q] });
+        }
+        throw new Unsupported("a symbol with no spelling (" + s.head + ")");
+      }
+    }
+  };
+
+  const env = new Map<string, Bound>();
+  for (const [name, i] of p.locals) {
+    env.set(name, { k: info.bnd[i], i });
+  }
+  try {
+    const top = lam(IR.expr(term, p.binders.map((k) => IR.decl(k))), env, info.bnd.slice());
+    const text = B.term_show(top, stmt ? -1 : 2, info.bnd.slice(), info.file);
+    return /[\^~]|\?/.test(text) ? null : text;
+  } catch (e) {
+    if (e instanceof Unsupported) {
+      return null;
+    }
+    throw e;
+  }
+}

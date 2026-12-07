@@ -1,5 +1,4 @@
-# A false goal: nothing is found within the budget.
-import Base
+# Not a theorem: nothing to find.
 
-def bad(n: Nat) -> {Nat.add(n, 1n) == n : Nat}:
+def add_one(n: Nat) -> {Nat.add(n, 1n) == n : Nat}:
   ?TODO

@@ -1,0 +1,403 @@
+// Filling one hole.
+//
+// A hole is first given to Canonical as it stands. A hole that is a whole
+// statement can also be split: on a variable bend2 still lets a match
+// scrutinize there, or on two of them, the tool writes the match with a hole
+// in every case and fills each case as a hole of its own (bend2 says what
+// each case's goal and context are; a case of a recursive constructor gets
+// its induction hypotheses). Cases may be split again, up to --split-depth.
+//
+// The strategies share the hole's time budget by rounds: every search of a
+// round gets the same slice of time, and the slice grows from round to
+// round, so a quick proof by induction is not starved by a direct search
+// that never ends, nor the reverse. What a round settles is kept.
+//
+// Every term kept was spliced into the file and accepted by bend2.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+import { B, type Err } from "./bend.ts";
+import { engine_run, type EngineOptions } from "./engine.ts";
+import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
+import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
+import { Unsupported } from "./translate.ts";
+import type { Checked, Workspace } from "./workspace.ts";
+
+export type SolveOptions = Options & {
+  timeout: number;       // seconds per hole
+  count: number;         // candidates checked per search
+  pairs: boolean;        // splits on two variables at once
+  split_depth: number;   // nested case splits
+  engine: Omit<EngineOptions, "timeout" | "count">;
+  verbose: boolean;
+  dump: string | null;   // a directory for the problems, as JSON
+};
+
+export type Status = "filled" | "refused" | "not found" | "unsupported" | "error";
+
+export type Report = {
+  status: Status;
+  term: string | null;
+  message: string | null;
+  seconds: number;
+  candidates: number;
+  searches: number;
+  steps: number;
+};
+
+// A hole, as the text before and after it.
+type Site = { pre: string; post: string };
+
+type Split = { vars: number[]; skel: string; holes: number[]; ok: boolean | null };
+
+type State = {
+  probe: Probe;
+  problem: Problem | Unsupported | null;
+  taken: Set<string>;
+  // where bend2 fails with the hole left as ?TODO, if it does
+  baseline: Checked;
+  def: string | null;
+  skips: number;         // terms of the last search with no spelling
+  solution: string | null;
+  dead: boolean;
+  exhausted: boolean;
+  tried: number;
+  refused: Set<string>;
+  splits: Split[] | null;
+};
+
+class TimeUp {}
+
+function is_stmt(s: Site): boolean {
+  return /(^|\n)[ \t]*$/.test(s.pre) && /^[ \t]*(#[^\n]*)?(\n|$)/.test(s.post);
+}
+
+function indent(s: Site): number {
+  return s.pre.length - (s.pre.lastIndexOf("\n") + 1);
+}
+
+export class Solver {
+  private readonly states = new Map<string, State>();
+  private deadline = 0;
+  private candidates = 0;
+  private searches = 0;
+  private steps = 0;
+  private last_refusal: string | null = null;
+  private dumps = 0;
+
+  constructor(private readonly ws: Workspace, private readonly file: string, private readonly o: SolveOptions) {}
+
+  private log(msg: string): void {
+    if (this.o.verbose) {
+      process.stderr.write(msg + "\n");
+    }
+  }
+
+  private remaining(): number {
+    return (this.deadline - performance.now()) / 1000;
+  }
+
+  private tick(): void {
+    if (this.remaining() <= 0) {
+      throw new TimeUp();
+    }
+  }
+
+  // An error bend2 raises because a hole is still open somewhere: one side of
+  // the comparison it could not make is, or holds, a ?TODO.
+  private open(e: Err): boolean {
+    const bnd = B.ctx_scope(e.ctx);
+    const has = (x: Err["exp"] | undefined): boolean =>
+      x !== undefined && typeof x !== "string" && B.expr_show(e.bok, x, bnd, e.spn?.file).includes(TODO);
+    return has(e.exp) || has(e.obs);
+  }
+
+  // Whether bend2 takes `text` at the site: the file checks; or it stops at
+  // a comparison a hole still open blocks (a def below the hole computes with
+  // the hole's def, as a program's examples do); or it stops at an error
+  // that is not about holes and was there before.
+  private async accept(site: Site, st: State, text: string): Promise<boolean> {
+    const c = await this.ws.check_with(this.file, site.pre + text + site.post);
+    if (c.fail === null) {
+      return true;
+    }
+    if (c.err !== null && this.open(c.err)) {
+      return true;
+    }
+    const b = st.baseline.err;
+    if (b !== null && c.err !== null && !this.open(b) && b.def === c.err.def && b.def !== st.def
+      && b.spn !== undefined && c.err.spn !== undefined && b.spn.file.ns === c.err.spn.file.ns
+      && B.err_show({ ...b, spn: undefined }) === B.err_show({ ...c.err, spn: undefined })) {
+      return true;
+    }
+    this.last_refusal = c.fail;
+    return false;
+  }
+
+  private async state(site: Site): Promise<State> {
+    const key = site.pre + "\u0000" + site.post;
+    let st = this.states.get(key);
+    if (st === undefined) {
+      const pr = probe(await this.ws.check_with(this.file, site.pre + "?" + MARK + site.post));
+      const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
+      st = {
+        probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, skips: 0,
+        solution: null, dead: !pr.ok, exhausted: false, tried: 0, refused: new Set(), splits: null,
+      };
+      if (pr.ok) {
+        const info = pr.info;
+        st.taken = names_taken(info);
+        try {
+          st.problem = problem_build(info, this.o);
+        } catch (e) {
+          if (!(e instanceof Unsupported)) {
+            throw e;
+          }
+          st.problem = e;
+          st.exhausted = true;
+        }
+        if (st.problem instanceof Unsupported) {
+          this.log("  outside the fragment: " + st.problem.why);
+        } else {
+          for (const n of st.problem.notes) {
+            this.log("  note: " + n);
+          }
+        }
+      }
+      this.states.set(key, st);
+    }
+    return st;
+  }
+
+  // One search of the hole as it stands, for `slice` seconds.
+  private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number): Promise<void> {
+    this.tick();
+    const stmt = is_stmt(site);
+    if (this.o.dump !== null) {
+      fs.mkdirSync(this.o.dump, { recursive: true });
+      fs.writeFileSync(path.join(this.o.dump, info.def.replace(/[^A-Za-z0-9_.]/g, "_") + "." + String(this.dumps++) + ".json"), JSON.stringify(problem.decl));
+    }
+    this.searches += 1;
+    let checked = 0;
+    let skips = 0;
+    const r = await engine_run(problem.decl, {
+      ...this.o.engine, timeout: Math.min(slice, this.remaining()), count: this.o.count + st.refused.size + st.skips,
+    }, async (term) => {
+      const text = solution_show(problem, info, st.taken, term, stmt);
+      if (text === null) {
+        skips += 1;
+        return false;
+      }
+      if (st.refused.has(text)) {
+        return false;
+      }
+      this.candidates += 1;
+      checked += 1;
+      this.log("    candidate: " + text);
+      if (await this.accept(site, st, text)) {
+        st.solution = text;
+        return true;
+      }
+      st.refused.add(text);
+      return checked >= this.o.count || this.remaining() <= 0;
+    });
+    this.steps += r.steps;
+    st.tried = slice;
+    st.skips = Math.max(st.skips, skips);
+    this.log("  search (" + slice.toFixed(2) + "s): " + r.done + (r.error === undefined ? "" : ": " + r.error) + ", " + String(r.found) + " terms, " + String(r.steps) + " steps");
+    if (st.solution === null && (r.done === "exhausted" || r.done === "error")) {
+      // nothing more will come of this search, however long it runs
+      st.exhausted = true;
+      if (r.done === "error") {
+        this.last_refusal = "Canonical refused the problem: " + String(r.error);
+      }
+    }
+  }
+
+  // The matches the hole can open: on one open variable, or on two.
+  private splits(site: Site, st: State, info: HoleInfo): Split[] {
+    const ctx = info.ctx;
+    const book = info.book;
+    const ind = indent(site);
+    const ctrs = (i: number) => {
+      const a = info.vars.find((v) => v[0] === i);
+      if (a === undefined || a[1].q.$ === "None" || !visible(info, i)) {
+        return null;
+      }
+      try {
+        const A = B.term_force(B.term_wnf(book, a[1].T));
+        if (A.$ !== "ADT") {
+          return null;
+        }
+        const cs = B.book_adt(book, A, ctx).c;
+        return cs.length > 8 ? null : cs.map((ctr) => {
+          const fields: string[] = [];
+          let tel = B.tele_fill(book, ctr.T, A.x, ctx);
+          for (let j = 0; j < ctr.n; j++) {
+            const all = B.tele_head(book, tel, ctx);
+            fields.push(all.k);
+            tel = all.B(B.Var(all.k, info.bnd.length + j));
+          }
+          return { ctr, fields };
+        });
+      } catch {
+        return null;
+      }
+    };
+    type Ctrs = NonNullable<ReturnType<typeof ctrs>>;
+    const pattern = (x: string, c: Ctrs[number], used: Set<string>): string => {
+      const names = c.fields.map((f) => {
+        const base = c.ctr.k === "Succ" && c.ctr.f === "Nat" ? (x.length === 1 ? x + "p" : "p")
+          : /^[A-Za-z]/.test(f) ? f[0] : "x";
+        let name = base;
+        for (let n = 1; used.has(name) || st.taken.has(name); n++) {
+          name = base + String(n);
+        }
+        used.add(name);
+        return name;
+      });
+      if (c.ctr.f === "Nat" && c.ctr.k === "Zero") {
+        return "0n";
+      }
+      if (c.ctr.f === "Nat" && c.ctr.k === "Succ") {
+        return "1n+" + names[0];
+      }
+      if (c.ctr.f === "List" && c.ctr.k === "Nil") {
+        return "[]";
+      }
+      if (c.ctr.f === "List" && c.ctr.k === "Con") {
+        return names[0] + " <> " + names[1];
+      }
+      return B.name_show(info.file, c.ctr.k) + "{" + names.join(", ") + "}";
+    };
+    const sp = (n: number) => " ".repeat(n);
+    const build = (vars: number[], cs: Ctrs[]): Split => {
+      let rows: Array<Ctrs[number][]> = [[]];
+      for (const c of cs) {
+        rows = rows.flatMap((r) => c.map((x) => r.concat([x])));
+      }
+      let skel = "match " + vars.map((i) => info.bnd[i]).join(", ") + ":";
+      const holes: number[] = [];
+      for (const row of rows) {
+        const used = new Set(info.bnd);
+        skel += "\n" + sp(ind + 2) + "case " + row.map((c, j) => pattern(info.bnd[vars[j]], c, used)).join(", ") + ":\n" + sp(ind + 4);
+        holes.push(skel.length);
+        skel += TODO;
+      }
+      return { vars, skel, holes, ok: null };
+    };
+    const open = info.pending.map((i) => [i, ctrs(i)] as const).filter((x): x is readonly [number, Ctrs] => x[1] !== null);
+    // a match with no case closes the goal: those first
+    const out = open.filter((x) => x[1].length === 0).concat(open.filter((x) => x[1].length > 0)).map(([i, c]) => build([i], [c]));
+    if (this.o.pairs && open.length <= 4) {
+      for (let a = 0; a < open.length; a++) {
+        for (let b = a + 1; b < open.length; b++) {
+          if (open[a][1].length * open[b][1].length <= 16 && open[a][1].length > 0 && open[b][1].length > 0) {
+            out.push(build([open[a][0], open[b][0]], [open[a][1], open[b][1]]));
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  // Tries to fill the site, every search bounded by `slice` seconds.
+  private async solve(site: Site, depth: number, slice: number): Promise<string | null> {
+    this.tick();
+    const st = await this.state(site);
+    if (st.solution !== null || st.dead || !st.probe.ok) {
+      return st.solution;
+    }
+    const info = st.probe.info;
+    this.log("hole in " + B.name_show(info.file, info.def) + " (depth " + String(depth) + "): "
+      + B.expr_show(info.book, info.goal, info.bnd.slice(), info.file));
+    if (st.splits === null) {
+      st.splits = depth < this.o.split_depth && is_stmt(site) ? this.splits(site, st, info) : [];
+    }
+    if (st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
+      // with nothing else to try, the search may as well take all the time
+      await this.direct(site, st, info, st.problem, st.splits.length === 0 && depth === 0 ? this.remaining() : slice);
+      if (st.solution !== null) {
+        return st.solution;
+      }
+    }
+    for (const sp of st.splits) {
+      if (sp.ok === null) {
+        sp.ok = await this.accept(site, st, sp.skel);
+        this.log("  match on " + sp.vars.map((i) => info.bnd[i]).join(", ") + (sp.ok ? "" : ": bend2 refuses it"));
+      }
+      if (!sp.ok) {
+        continue;
+      }
+      // the cases in order, each with the ones before it filled: a def below
+      // that computes through them then says something of the candidate
+      let text = sp.skel;
+      let done = 0;
+      for (let delta = 0; done < sp.holes.length; done++) {
+        const off = sp.holes[done] + delta;
+        const cs: Site = { pre: site.pre + text.slice(0, off), post: text.slice(off + TODO.length) + site.post };
+        const s = await this.solve(cs, depth + 1, slice);
+        if (s === null) {
+          if ((await this.state(cs)).dead) {
+            sp.ok = false;
+          }
+          break;
+        }
+        text = text.slice(0, off) + s + text.slice(off + TODO.length);
+        delta += s.length - TODO.length;
+      }
+      if (done === sp.holes.length) {
+        if (await this.accept(site, st, text)) {
+          st.solution = text;
+          return text;
+        }
+        sp.ok = false;
+      }
+    }
+    st.dead = st.exhausted && st.splits.every((sp) => sp.ok === false);
+    return null;
+  }
+
+  // Fills the ?TODO at `off` of `text`, the file's current text.
+  async fill(text: string, off: number): Promise<Report> {
+    const start = performance.now();
+    this.deadline = start + this.o.timeout * 1000;
+    const site: Site = { pre: text.slice(0, off), post: text.slice(off + TODO.length) };
+    let term: string | null = null;
+    let timed_out = false;
+    try {
+      for (let slice = Math.min(0.25, this.o.timeout); term === null; slice *= 4) {
+        term = await this.solve(site, 0, Math.min(slice, this.o.timeout));
+        if ((await this.state(site)).dead || slice >= this.o.timeout) {
+          break;
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof TimeUp)) {
+        throw e;
+      }
+      timed_out = true;
+    }
+    const st = await this.state(site);
+    term = term ?? st.solution;
+    const done = (status: Status, message: string | null): Report => ({
+      status, term, message,
+      seconds: (performance.now() - start) / 1000,
+      candidates: this.candidates, searches: this.searches, steps: this.steps,
+    });
+    if (term !== null) {
+      return done("filled", null);
+    }
+    if (!st.probe.ok) {
+      return done(st.probe.status, st.probe.why);
+    }
+    if (this.candidates > 0) {
+      return done("refused", this.last_refusal);
+    }
+    if (st.problem instanceof Unsupported && this.searches === 0) {
+      return done("unsupported", "the goal has " + st.problem.why);
+    }
+    return done("not found", timed_out || !st.dead ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space");
+  }
+}

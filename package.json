@@ -1,0 +1,22 @@
+{
+  "name": "canonical-bend",
+  "version": "0.2.0",
+  "description": "Fills the ?TODO holes of Bend 2 files with terms found by Canonical and checked by bend2",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "canonical-bend": "src/main.ts"
+  },
+  "scripts": {
+    "fetch-bend": "scripts/fetch-bend.sh",
+    "build-engine": "cargo build --release --manifest-path engine/Cargo.toml",
+    "typecheck": "tsc | grep -E '^(src|tests)/' && exit 1 || echo ok",
+    "test": "bun tests/run.ts",
+    "setup": "scripts/fetch-bend.sh && cargo build --release --manifest-path engine/Cargo.toml"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.0",
+    "typescript": "^5.8.0"
+  }
+}

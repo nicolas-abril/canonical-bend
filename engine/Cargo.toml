@@ -1,0 +1,20 @@
+[package]
+name = "canonical-engine"
+version = "0.2.0"
+edition = "2021"
+description = "Runs Canonical (Chase Norman's type inhabitation solver) on a problem in its JSON IR and streams the terms it finds"
+license = "MIT"
+
+# Canonical itself, unmodified, at a pinned commit. Its crates set no global
+# allocator with default features off; this binary brings its own (alloc.rs).
+[dependencies]
+canonical-core = { git = "https://github.com/chasenorman/Canonical", rev = "620f35c3be341c28dca2a50287f95ae024c04c56", default-features = false }
+canonical-compat = { git = "https://github.com/chasenorman/Canonical", rev = "620f35c3be341c28dca2a50287f95ae024c04c56", default-features = false }
+serde_json = "1.0"
+rayon = "1.10.0"
+mimalloc = "0.1.43"
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+debug = false

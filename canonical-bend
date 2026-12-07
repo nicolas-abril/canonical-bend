@@ -1,0 +1,3 @@
+#!/bin/sh
+# canonical-bend FILE.bend [options]: see README.md, or --help.
+exec bun "$(dirname "$0")/src/main.ts" "$@"

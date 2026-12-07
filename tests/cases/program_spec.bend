@@ -1,6 +1,5 @@
-# A program hole; the defs below it are its spec, which bend3 checks for
-# every candidate.
-import Base
+# A program found from its specification: the hole is a function, and the
+# defs below it are what bend2 checks it against.
 
 def double(n: Nat) -> Nat:
   ?TODO

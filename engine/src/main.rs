@@ -1,0 +1,195 @@
+//! canonical-engine: Canonical as a command.
+//!
+//! Reads one problem in Canonical's own input format (an `IRDecl` as JSON,
+//! the format its Lean tactic exports with `+debug`), runs Canonical's prover
+//! on it, and writes one JSON object per line to stdout:
+//!
+//!   {"term": <IRSpine>}                  a term of the problem's type
+//!   {"done": REASON, "steps": N, ...}    the last line; REASON is one of
+//!                                        "count", "exhausted", "timeout",
+//!                                        "memory", "stopped" (SIGTERM)
+//!   {"error": MESSAGE}                   Canonical refused the problem
+//!
+//! Nothing of the search lives here: the type theory, the constraint solving,
+//! the heuristics and the parallel iterative deepening are the canonical-core
+//! and canonical-compat crates, unmodified.
+
+mod alloc;
+
+use canonical_compat::ir::{IRDecl, IRExpr};
+use canonical_core::core::Term;
+use canonical_core::prover::Prover;
+use canonical_core::search::RUN;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+#[global_allocator]
+static GLOBAL: alloc::Counting = alloc::Counting;
+
+const USAGE: &str = "usage: canonical-engine PROBLEM.json|- [--timeout SECONDS] [--count N] [--threads N] [--max-mem MB] [--ai]";
+
+static FOUND: AtomicUsize = AtomicUsize::new(0);
+static FINISHED: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+// SIGTERM asks for the last line now: whoever reads has the term it wanted.
+extern "C" fn on_term(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+fn say(line: &str) {
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    // The reader left: nothing more to do.
+    if writeln!(out, "{}", line).is_err() || out.flush().is_err() {
+        std::process::exit(0);
+    }
+}
+
+fn fail(msg: &str) -> ! {
+    say(&serde_json::json!({ "error": msg }).to_string());
+    std::process::exit(2)
+}
+
+fn main() {
+    let mut path: Option<String> = None;
+    let mut timeout = 10.0f64;
+    let mut count = 1usize;
+    let mut threads = 4usize;
+    let mut max_mem = 2048usize;
+    let mut ai = false;
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut num = |what: &str| -> f64 {
+            args.next().and_then(|v| v.parse::<f64>().ok()).unwrap_or_else(|| {
+                eprintln!("canonical-engine: {} takes a number\n{}", what, USAGE);
+                std::process::exit(64)
+            })
+        };
+        match a.as_str() {
+            "--timeout" => timeout = num("--timeout"),
+            "--count" => count = num("--count") as usize,
+            "--threads" => threads = num("--threads") as usize,
+            "--max-mem" => max_mem = num("--max-mem") as usize,
+            "--ai" => ai = true,
+            _ if path.is_none() && (a == "-" || !a.starts_with("--")) => path = Some(a),
+            _ => {
+                eprintln!("canonical-engine: unknown argument {}\n{}", a, USAGE);
+                std::process::exit(64)
+            }
+        }
+    }
+    let Some(path) = path else {
+        eprintln!("{}", USAGE);
+        std::process::exit(64)
+    };
+
+    let mut text = String::new();
+    let read = if path == "-" {
+        std::io::stdin().read_to_string(&mut text).map(|_| ())
+    } else {
+        std::fs::File::open(&path).and_then(|mut f| f.read_to_string(&mut text)).map(|_| ())
+    };
+    if let Err(e) = read {
+        fail(&format!("cannot read {}: {}", path, e));
+    }
+    let problem: IRDecl = match serde_json::from_str(&text) {
+        Ok(p) => p,
+        Err(e) => fail(&format!("not a Canonical problem: {}", e)),
+    };
+    drop(text);
+
+    // Canonical reports a malformed problem (an undeclared name, a symbol not
+    // fully applied) by panicking; so does its stack guard.
+    std::panic::set_hook(Box::new(|info| {
+        let msg = if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else if let Some(s) = info.payload().downcast_ref::<&'static str>() {
+            s.to_string()
+        } else {
+            "internal panic".to_string()
+        };
+        fail(&msg)
+    }));
+
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .stack_size(256 << 20)
+        .build_global()
+        .expect("thread pool");
+
+    unsafe {
+        libc::signal(libc::SIGTERM, on_term as extern "C" fn(libc::c_int) as libc::sighandler_t);
+    }
+
+    let start = Instant::now();
+    let worker = std::thread::Builder::new()
+        .stack_size(1 << 30)
+        .spawn(move || {
+            let (decl, tokens) = problem.to_problem();
+            if ai {
+                canonical_core::ai::start(&tokens);
+            }
+            let prover = Prover::new(decl.downgrade());
+            let seen: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
+            let (result, _) = prover.prove(
+                &|term: Term| {
+                    let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
+                    let expr = IRExpr::from_lambda::<false>(term, bindings, false);
+                    let line = serde_json::json!({ "term": expr.spine }).to_string();
+                    let mut seen = seen.lock().unwrap();
+                    if FOUND.load(Ordering::Relaxed) >= count || !seen.insert(line.clone()) {
+                        return;
+                    }
+                    say(&line);
+                    if FOUND.fetch_add(1, Ordering::Relaxed) + 1 >= count {
+                        RUN.store(false, Ordering::Relaxed);
+                    }
+                },
+                false,
+            );
+            FINISHED.store(true, Ordering::Release);
+            // The problem is leaked on purpose: the process ends here.
+            std::mem::forget(decl);
+            result.steps
+        })
+        .expect("worker thread");
+
+    let parent = std::os::unix::process::parent_id();
+    let mut reason = "";
+    while !FINISHED.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(5));
+        if !reason.is_empty() {
+            continue;
+        }
+        if STOP.load(Ordering::Relaxed) {
+            reason = "stopped";
+        } else if start.elapsed().as_secs_f64() > timeout {
+            reason = "timeout";
+        } else if alloc::allocated() > max_mem << 20 {
+            reason = "memory";
+        } else if std::os::unix::process::parent_id() != parent {
+            // Orphaned: whoever asked is gone.
+            std::process::exit(0);
+        }
+        if !reason.is_empty() {
+            RUN.store(false, Ordering::Relaxed);
+        }
+    }
+    let steps = worker.join().unwrap_or(0);
+    let found = FOUND.load(Ordering::Relaxed);
+    if reason.is_empty() {
+        reason = if found >= count { "count" } else { "exhausted" };
+    }
+    say(&serde_json::json!({
+        "done": reason,
+        "steps": steps,
+        "found": found,
+        "seconds": start.elapsed().as_secs_f64(),
+    })
+    .to_string());
+    std::process::exit(0)
+}
