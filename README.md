@@ -13,7 +13,9 @@ Canonical's, and every term kept was accepted by bend2's checker on the whole
 file, so soundness lives in bend2. With `--refine`, a hole the search leaves
 open is given to a language model, which writes the outline of the proof and
 leaves its steps as holes for the search ([below](#partial-proofs-from-a-language-model));
-its terms go through the same check.
+its terms go through the same check. On a sample of the laws published on
+BendHub, the search alone fills 58%, and 91% with a small model's part
+([the numbers](#on-bendhub)).
 
 ```python
 def add_zero(n: Nat) -> {Nat.add(n, 0n) == n : Nat}:
@@ -389,7 +391,10 @@ suites/nng/nng.bend:416:3 in le_total: filled by a model's partial proof and sea
 
 **What is sent.** With `--refine`, the text of the file and of the local
 files it imports, and the goals of the holes, go to Anthropic. Without it
-nothing leaves the machine.
+nothing leaves the machine. A file of more than 200 kB is given in part: its
+head, the declarations next to the hole (what stands next to a lemma is most
+often proved the way it is) and the ones named around it, with a line where
+some are left out.
 
 **Credentials.** `--refine-via api` calls the Anthropic API through its SDK
 (`bun install` fetches it), with the credentials the SDK finds: a profile of
@@ -439,7 +444,8 @@ an induction of its own). `--partial` wrote that proof: the statement is
 reduced to the one fact. What the model cannot do here is add the lemma: its
 term stands where the hole was.
 
-It was not run on BendHub: the packages would be sent to a third party.
+On BendHub's laws, where the file around a hole is a finished package, the
+model's part is larger: [below](#with---refine).
 
 ## What to know
 
@@ -499,6 +505,70 @@ side goals, the goal's constructors and the counterexample check (this run,
 against the code before them): 657 filled before, 696 after; 40 laws
 gained, 18 of them without search, and one lost, which the code before
 filled in the last of its 20 seconds.
+
+### With `--refine`
+
+Of the 499 laws not filled above, 435 have a goal to give a model: the
+other 64 are holes bend2 does not get to in the 20 s, or runs that were
+killed. Each of the 435 was run again on 2026-12-08 with `--refine`: the
+search first, then `claude-haiku-5-5` through the `claude` command, three
+answers at most, once.
+
+| | laws | the search | with the model |
+|---|---|---|---|
+| all | 1,195 | 696 (58.2%) | 1,089 (91.1%) |
+| the author's proof is `{==}` | 275 | 267 | 268 |
+| the author's proof is one line | 561 | 451 (80.4%) | 520 (92.7%) |
+| two to eight lines | 468 | 185 (39.5%) | 425 (90.8%) |
+| nine lines or more | 166 | 60 (36.1%) | 144 (86.7%) |
+
+    canonical-bend FILE.bend --refine --refine-model claude-haiku-5-5
+
+393 of the 435 were filled (90.3%): 328 from the model's first answer, 57
+from its second (after bend2 refused the first, or the search left a hole of
+it open), 8 from its third. The 64 never given to it count as not filled.
+Every proof counted was checked by bend2 on the whole file, like the
+search's; a proof cannot lean on a lemma further down that leans on the law
+itself, because bend2 takes a file's defs in order.
+
+**What it cost.** $14.84 for the 435 laws, as the `claude` command reports
+it: 3.4 cents a law (median 1.5), for 592 answers, 32 million tokens read
+and 5 million written. A law took 39 s at the median, the search before
+the model included, and nine in ten under 144 s.
+
+**The larger model.** A random 30 of the 435 were also run with
+`claude-opus-5-5`. On the 25 of them both models were given, it filled 22
+for $14.36, and `claude-haiku-5-5` 21 for $0.62. For this work the small
+model is the one to use; the default stays the large one, for the proofs
+where a plan is harder to find.
+
+**Whose work it is.** 379 of the 393 proofs are whole terms as the model
+wrote them, with bend2's refusals sent back to it when there were any. In 14
+it left steps as holes and the search filled them. So on these laws the
+search adds little to the model, and the two do different work: the search
+fills 696 laws alone, most in under a second, with nothing sent anywhere and
+nothing to pay, and the model takes the ones that need a plan. Of the 42 not
+filled, 36 end with a partial proof bend2 accepts, its open steps left as
+`?TODO` (what `--partial` writes).
+
+**Read it for what it is.**
+
+- The setting is one hole in a finished package. The model reads the file
+  with every other proof in place, and a law's neighbours are often proved
+  the way it is: a one-line call of the lemma that does the work, or a
+  family of lemmas of one shape. 214 of the 393 proofs are the author's to
+  the letter (spacing aside), and for 16 of those the same text stands
+  elsewhere in what the model is shown, as the proof of a twin lemma. This
+  measures filling a hole in a package, and says nothing of writing a
+  package's proofs from nothing.
+- The packages are public: the model may have seen some of them.
+- One run. Another would fill other laws at the margin.
+- Three passes make the 435: 357 at `--timeout 10`; 63 in files of more
+  than 200 kB, run after the tool learned to give such a file in part (57
+  filled); 15 in files bend2 takes more than 10 s to check, at `--timeout
+  20` (13 filled).
+- The packages' text went to Anthropic for this run, and none of it is in
+  this repository.
 
 ## On Canonical's own suite
 
@@ -616,7 +686,9 @@ of constructors, the fields of an equation, a witness read off the goal's
 constructor, a pair opened), and side goals (`side`: a lemma whose equation is
 proved after it, the cases of a recursive call, a constructor whose equation
 holds by `{==}`). `--refine` is run with the model's answers read from a
-file (`tests/cases/refine.replies.json`, named by `$CANONICAL_BEND_REPLIES`):
+file (`tests/cases/refine.replies.json`, named by `$CANONICAL_BEND_REPLIES`;
+two more cases write theirs: a term long enough that the `--json` report
+does not fit a pipe, and a file long enough to be given in part):
 an answer that is no term, one bend2 refuses, a partial proof the search
 completes, and one that stays partial and is written by `--partial`. No test
 calls a model. `bun run typecheck` (after `bun install`) type
