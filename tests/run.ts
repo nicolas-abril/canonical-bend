@@ -180,6 +180,21 @@ await cli("cli_refine_long", ["refine.bend", "--hole", "add_zero", "--split-dept
   fs.writeFileSync(path.join(d, "long.replies.json"),
     JSON.stringify(["```bend\nmatch x:\n  # " + "long ".repeat(20_000) + "\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```"]));
 }, true);
+// a file too long to give the model whole is given by the declarations
+// next to the hole and the ones named around it
+await cli("cli_refine_long_file", ["refine.bend", "--hole", "add_zero", "--split-depth", "0", "--timeout", "2", "--refine", "--json", "--dry-run", "--dump", "DIR/dump"], (d, out, code) => {
+  const h = JSON.parse(out).holes[0];
+  const ask = fs.readFileSync(path.join(d, "dump", "add_zero.refine1.ask.md"), "utf8");
+  return code !== 0 || h.status !== "filled" ? "exit " + String(code) + ", the hole: " + String(h.status)
+    : !ask.includes("The file is long (3") || !/# \.\.\. \(\d+ declarations not shown\)/.test(ask) ? "the file is not said to be cut"
+    : ask.length > 150_000 ? "the question has " + String(ask.length) + " characters"
+    : !ask.includes("def add(a: Nat, b: Nat)") || !ask.includes("def filler29()") ? "a declaration named around the hole, or next to it, is not shown" : null;
+}, { CANONICAL_BEND_REPLIES: "DIR/long.replies.json" }, (d) => {
+  const f = path.join(d, "refine.bend");
+  const filler = Array.from({ length: 30 }, (_, i) => "def filler" + String(i) + "() -> Nat:\n  # " + "long ".repeat(2000) + "\n  0n\n\n").join("");
+  fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("def add_zero(", filler + "def add_zero("));
+  fs.writeFileSync(path.join(d, "long.replies.json"), JSON.stringify(["```bend\nmatch x:\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```"]));
+});
 // without --refine nothing is asked, and --partial alone is refused
 await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");

@@ -28,7 +28,7 @@ import { forward_steps, type Cases, type Forward } from "./forward.ts";
 import { MARK, TODO, holes_scan, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
 import { ModelError, type Model } from "./model.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
-import { FILE_MOST, HOLE, ask_again, ask_first, ask_open, ask_refused, primer, reply_term, type HoleWords, type Open } from "./refine.ts";
+import { HOLE, ask_again, ask_first, ask_open, ask_refused, primer, reply_term, type HoleWords, type Open } from "./refine.ts";
 import { refute, refute_goal } from "./refute.ts";
 import { simp_goal } from "./simp.ts";
 import { Unsupported } from "./translate.ts";
@@ -1041,9 +1041,6 @@ export class Solver {
     // inside an expression two past its line's
     const pad = stmt ? line.length : line.length - line.trimStart().length + 2;
     const text = site.pre + HOLE + site.post;
-    if (text.length > FILE_MOST) {
-      return none("the model was not asked: the file is too long to give it whole (" + String(Math.round(text.length / 1000)) + " kB)");
-    }
     // a term as shown: its later lines without the hole's column
     const flat = (t: string): string => t.split("\n").map((l, i) => i === 0 ? l : l.slice(Math.min(pad, l.length - l.trimStart().length))).join("\n");
     const dir = path.dirname(this.file);

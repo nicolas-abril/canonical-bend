@@ -20,8 +20,12 @@ import { TODO } from "./holes.ts";
 
 export const HOLE = "?HOLE";
 
-// a file of more bytes than this is not given to the model
-export const FILE_MOST = 200_000;
+// a file of more bytes than this is not given to the model whole: of it,
+// the declarations next to the hole up to NEAR_MOST bytes (what stands next
+// to a lemma is most often proved the way it is), and the ones named around
+// the hole
+const FILE_MOST = 200_000;
+const NEAR_MOST = 60_000;
 // the files it imports are given whole up to this many bytes together, and
 // Base by the defs named around the hole up to this many
 const IMPORTS_MOST = 120_000;
@@ -79,7 +83,7 @@ function words(text: string): string[] {
 // looked up as written and without what is before each of its dots (the
 // alias a file is imported under). `through` are declarations that are not
 // shown, only read for the names in them (the hole's own file, given whole).
-function named(shown: Block[], through: Block[], seeds: string, always: string[], most: number): { text: string; all: boolean } {
+function named(shown: Block[], through: Block[], seeds: string, always: string[], most: number): { text: string; all: boolean; taken: Set<Block> } {
   const by = new Map<string, Array<Block & { show: boolean }>>();
   for (const [bs, show] of [[shown, true], [through, false]] as const) {
     for (const b of bs) {
@@ -117,7 +121,42 @@ function named(shown: Block[], through: Block[], seeds: string, always: string[]
     front = next;
   }
   const text = [...taken].sort((a, b) => a.at - b.at).map((b) => b.text).join("\n\n");
-  return { text, all };
+  return { text, all, taken };
+}
+
+// Of a file too long to give whole: its head (the imports), the declaration
+// with the hole and the ones next to it, two above for one below, and of the
+// rest the ones named around the hole, in the order of the file.
+function part(text: string, mine: Block[], seeds: string): string {
+  const at = text.indexOf(HOLE);
+  let own = mine.findIndex((b, i) => b.at <= at && (i + 1 === mine.length || mine[i + 1].at > at));
+  if (own < 0) {
+    own = 0;
+  }
+  const near = new Set<Block>(mine.length === 0 ? [] : [mine[own]]);
+  let size = mine.length === 0 ? 0 : mine[own].text.length;
+  for (let up = own - 1, down = own + 1, turn = 0; up >= 0 || down < mine.length; turn++) {
+    const below = up < 0 || (down < mine.length && turn % 3 === 2);
+    const b = below ? mine[down++] : mine[up--];
+    if (size + b.text.length > NEAR_MOST) {
+      break;
+    }
+    size += b.text.length;
+    near.add(b);
+  }
+  const far = named(mine.filter((b) => !near.has(b)), [...near], seeds, [], BLOCKS_MOST).taken;
+  const head = mine.length === 0 ? text : text.slice(0, mine[0].at);
+  let out = cut(head.trimEnd(), ERROR_MOST);
+  let gap = 0;
+  for (const b of mine) {
+    if (near.has(b) || [...far].some((t) => t.at === b.at)) {
+      out += (gap === 0 ? "\n\n" : "\n\n# ... (" + String(gap) + " declaration" + (gap === 1 ? "" : "s") + " not shown)\n\n") + b.text;
+      gap = 0;
+    } else {
+      gap += 1;
+    }
+  }
+  return out + (gap === 0 ? "" : "\n\n# ... (" + String(gap) + " declaration" + (gap === 1 ? "" : "s") + " not shown)");
 }
 
 export type HoleWords = {
@@ -146,8 +185,13 @@ export function ask_first(a: {
 }): string {
   const mine = blocks_of(a.text);
   const seeds = [a.hole.goal ?? "", ...a.hole.scope, ...mine.filter((b) => b.name === a.def).map((b) => b.text)].join("\n");
+  const long = a.text.length > FILE_MOST;
+  const shown = long ? part(a.text, mine, seeds) : a.text.trimEnd();
   let out = "The file `" + a.name + "`. The hole to fill is written `" + HOLE + "`"
-    + (a.text.includes(TODO) ? "; each `" + TODO + "` is another hole of the file, which is not yours to fill" : "") + ".\n\n```bend\n" + a.text.trimEnd() + "\n```\n\n";
+    + (shown.includes(TODO) ? "; each `" + TODO + "` is another hole of the file, which is not yours to fill" : "") + "."
+    + (long ? " The file is long (" + String(Math.round(a.text.length / 1000)) + " kB), so not all of it is shown: the declarations next to the hole, and the ones named around it."
+      + " A line `# ... (N declarations not shown)` stands where some are left out; they are there, and what you know of them by name can be used." : "")
+    + "\n\n```bend\n" + shown + "\n```\n\n";
   const whole = a.others.reduce((n, o) => n + o.text.length, 0) <= IMPORTS_MOST;
   for (const o of a.others) {
     if (whole) {
