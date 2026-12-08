@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { bend_load } from "./bend.ts";
 import { engine_path } from "./engine.ts";
 import { TODO, hole_def, holes_scan, line_col } from "./holes.ts";
+import { MODEL, model_open, type Via } from "./model.ts";
 import { Solver, type How, type Reason, type Report, type SolveOptions } from "./solve.ts";
 import { Workspace } from "./workspace.ts";
 
@@ -41,6 +42,21 @@ holes filled. Says how each hole was filled, or why it was not.
                      equation between constructors, substitution
   --no-side-goals    a lemma's equation hypotheses are not left as holes of
                      their own: the search writes their proofs out itself
+  --refine           for a hole the search leaves open, ask a language model
+                     (Claude) for a partial proof: a term for the hole with
+                     ?TODOs of its own, which bend2 checks and the search
+                     fills; what bend2 refuses or the search leaves goes back
+                     to the model for its next answer. This sends the file,
+                     the files it imports and the goals to Anthropic.
+  --refine-rounds N  answers asked of the model per hole (default 3)
+  --refine-model ID  the model (default ${MODEL})
+  --refine-via HOW   api: the Anthropic API, with the credentials the SDK
+                     finds (ANTHROPIC_API_KEY, or \`ant auth login\`); claude:
+                     the claude command of Claude Code, with its login
+                     (default: api if a key is set, else claude if installed)
+  --partial          with --refine: a hole that is still not filled is
+                     replaced by the best partial proof bend2 accepts, its
+                     open steps left as ?TODO
   --json             the report as JSON
   --verbose          the searches, on stderr
   --dump DIR         write every problem given to Canonical to DIR, as JSON
@@ -61,9 +77,11 @@ type Args = {
   deps: boolean;
   out: string | null;
   json: boolean;
+  refine: { on: boolean; rounds: number; model: string; via: Via };
+  partial: boolean;
   bend2: string | undefined;
   engine: string | undefined;
-  solve: Omit<SolveOptions, "engine"> & { threads: number; max_mem: number; ai: boolean };
+  solve: Omit<SolveOptions, "engine" | "refine"> & { threads: number; max_mem: number; ai: boolean };
 };
 
 class Misuse {
@@ -73,6 +91,7 @@ class Misuse {
 function args_parse(argv: string[]): Args {
   const a: Args = {
     file: "", holes: [], dry: false, deps: true, out: null, json: false, bend2: undefined, engine: undefined,
+    refine: { on: false, rounds: 3, model: MODEL, via: "auto" }, partial: false,
     solve: {
       premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
@@ -114,6 +133,18 @@ function args_parse(argv: string[]): Args {
       case "--in-place": break;
       case "--out": a.out = value(); a.deps = false; break;
       case "--json": a.json = true; break;
+      case "--refine": a.refine.on = true; break;
+      case "--refine-rounds": a.refine.rounds = number(1, true); break;
+      case "--refine-model": a.refine.model = value(); break;
+      case "--refine-via": {
+        const v = value();
+        if (v !== "api" && v !== "claude") {
+          throw new Misuse("--refine-via " + v + ": expected api or claude");
+        }
+        a.refine.via = v;
+        break;
+      }
+      case "--partial": a.partial = true; break;
       case "--verbose": a.solve.verbose = true; break;
       case "--dump": a.solve.dump = value(); break;
       case "--bend2": a.bend2 = value(); break;
@@ -135,6 +166,9 @@ function args_parse(argv: string[]): Args {
   if (a.dry && a.out !== null) {
     throw new Misuse("--dry-run and --out are exclusive");
   }
+  if (a.partial && !a.refine.on) {
+    throw new Misuse("--partial is for --refine: the partial proofs are the model's");
+  }
   a.file = files[0];
   if (!fs.existsSync(a.file) || !fs.statSync(a.file).isFile()) {
     throw new Misuse(a.file + " is not a file");
@@ -143,7 +177,8 @@ function args_parse(argv: string[]): Args {
 }
 
 // `rests`: the defs a fill uses that still have a hole when the run ends.
-type Row = Report & { file: string; line: number; col: number; def: string | null; rests: string[] };
+// `wrote`: the hole was replaced by its partial proof (--partial).
+type Row = Report & { file: string; line: number; col: number; def: string | null; rests: string[]; wrote: boolean };
 
 function wanted(holes: string[], def: string | null, line: number, col: number): boolean {
   return holes.length === 0 || holes.some((h) => h === def || h === String(line) || h === String(line) + ":" + String(col));
@@ -153,6 +188,7 @@ const HOW: Record<How, string> = {
   evaluation: "evaluation",
   rewriting: "matches and rewriting, with no search",
   search: "search",
+  refinement: "a model's partial proof and search",
 };
 
 // why a hole was not filled, in the order of the summary: the words for it,
@@ -186,12 +222,16 @@ function row_place(r: Row): string {
 function row_show(r: Row, same: string | null = null): string {
   let out = row_place(r) + ": " + (r.how !== null ? "filled by " + HOW[r.how] : "NOT FILLED, " + reason_words(r.reason))
     + " (" + r.seconds.toFixed(2) + "s" + (r.searches === 0 ? "" : ", " + count(r.searches, "search") + ", "
-      + count(r.candidates, "candidate") + ", " + count(r.steps, "step")) + ")";
+      + count(r.candidates, "candidate") + ", " + count(r.steps, "step")) + (r.asks === 0 ? "" : ", " + count(r.asks, "answer") + " of the model") + ")";
   // a term's later lines are indented for the hole's column
   const pad = " ".repeat(r.col - 1);
-  const term = r.term === null ? null : r.term.split("\n").map((l, i) => i > 0 && l.startsWith(pad) ? l.slice(pad.length) : l).join("\n");
+  const flat = (t: string): string => t.split("\n").map((l, i) => i > 0 && l.startsWith(pad) ? l.slice(pad.length) : l).join("\n");
+  const term = r.term === null ? null : flat(r.term);
   const goal = r.term !== null || r.goal === null ? null : "goal: " + (r.goal.length > 600 ? r.goal.slice(0, 600) + " ..." : r.goal);
-  for (const text of [term, goal, same === null ? r.message : "the error shown at " + same]) {
+  // what came of the model's answers, and the partial proof they left
+  const refine = r.refine === null ? null : r.refine + (r.partial === null ? "" : "; the partial proof bend2 accepts, "
+    + count(holes_scan(r.partial).length, "hole") + " left" + (r.wrote ? ", put in the hole's place" : "") + ":\n" + flat(r.partial));
+  for (const text of [term, goal, same === null ? r.message : "the error shown at " + same, refine]) {
     if (text !== null) {
       out += "\n" + text.split("\n").map((l) => "  " + l).join("\n");
     }
@@ -217,6 +257,12 @@ function summary_show(rows: Row[], a: Args, checks: number): string {
     if (rs.length > 0) {
       out += "\n" + String(rs.length) + " not filled, " + words + ": " + hint(a) + rs.map((r) => "\n  " + row_place(r)).join("");
     }
+  }
+  const partial = rows.filter((r) => r.how === null && r.partial !== null);
+  if (partial.length > 0) {
+    out += "\n" + String(partial.length) + " of those not filled " + (partial.length === 1 ? "has" : "have") + " a partial proof of the model's that bend2 accepts"
+      + (a.partial ? ", now in the hole's place with its open steps as ?TODO" : " (shown with the hole; --partial puts it in the hole's place)")
+      + partial.map((r) => "\n  " + row_place(r)).join("");
   }
   return out;
 }
@@ -274,7 +320,15 @@ async function main(): Promise<number> {
   const a = args_parse(process.argv.slice(2));
   await bend_load(a.bend2);
   const { threads, max_mem, ai, ...rest } = a.solve;
-  const o: SolveOptions = { ...rest, engine: { bin: engine_path(a.engine), threads, max_mem, ai } };
+  const log = (msg: string): void => {
+    if (a.solve.verbose) {
+      process.stderr.write(msg + "\n");
+    }
+  };
+  const o: SolveOptions = {
+    ...rest, engine: { bin: engine_path(a.engine), threads, max_mem, ai },
+    refine: a.refine.on ? { model: model_open(a.refine.via, a.refine.model, log), rounds: a.refine.rounds, down: null } : null,
+  };
 
   const ws = await Workspace.open(a.file);
   const rows: Row[] = [];
@@ -337,7 +391,7 @@ async function main(): Promise<number> {
           continue;
         }
         const report = await new Solver(ws, file, o).fill(text, off);
-        const row: Row = { file: rel(file), line, col, def, rests: [], ...report };
+        const row: Row = { file: rel(file), line, col, def, rests: [], wrote: a.partial && report.term === null && report.partial !== null, ...report };
         rows.push(row);
         if (!a.json) {
           const same = row.reason === "unreached" && row.message !== null ? shown.get(row.message) ?? null : null;
@@ -351,6 +405,13 @@ async function main(): Promise<number> {
           fills.set(file, (fills.get(file) ?? []).concat([[offs[nth], report.term]]));
           // at once: a run that is stopped keeps what it has filled
           save(file);
+        } else if (row.wrote && report.partial !== null) {
+          // the hole is now the partial proof's holes: they are passed
+          // over, and stay for the next run
+          ws.set(file, text.slice(0, off) + report.partial + text.slice(off + TODO.length));
+          fills.set(file, (fills.get(file) ?? []).concat([[offs[nth], report.partial]]));
+          save(file);
+          left += holes_scan(report.partial).length;
         } else {
           left += 1;
         }

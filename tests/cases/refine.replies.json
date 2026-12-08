@@ -1,0 +1,6 @@
+[
+  "The proof is by induction on x.",
+  "By computation:\n\n```bend\n{==}\n```",
+  "```bend\nmatch x:\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```",
+  "```bend\n  match a:\n    case 0n:\n      ?TODO\n    case 1n+p:\n      ?TODO\n```\nNeeds mul_zero and mul_succ."
+]

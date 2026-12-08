@@ -95,3 +95,5 @@ many of them (41 of its 59 proofs go through `simp`, with lemmas such as
 | `mul_left_cancel` | sorry | - | - |
 | `mul_right_eq_self` | 0.03 s | 0.86 s | 0.91 s |
 | **solved** | 59 of 62 | 68 of 74 | 68 of 74 |
+
+With `--refine` (a language model writes a partial proof for a hole the search leaves, see the README), run once on 2026-12-08 with `claude-opus-5-5`, the six problems with `-` above were all filled, each from the model's first answer, a whole proof that bend2 accepts: `add_sq` in 49 s, `le_antisymm` 28 s, `le_total` 25 s, `le_two` 13 s, `le_mul_right` 16 s, `mul_left_cancel` 24 s (the 5 s of search included). The columns above are without it.

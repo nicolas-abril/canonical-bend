@@ -25,8 +25,10 @@ import { B, type Err } from "./bend.ts";
 import { engine_run, type EngineCtl, type EngineOptions, type EngineResult } from "./engine.ts";
 import type { IRSpine } from "./ir.ts";
 import { forward_steps, type Cases, type Forward } from "./forward.ts";
-import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
+import { MARK, TODO, holes_scan, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
+import { ModelError, type Model } from "./model.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
+import { FILE_MOST, HOLE, ask_again, ask_first, ask_open, ask_refused, primer, reply_term, type HoleWords, type Open } from "./refine.ts";
 import { refute, refute_goal } from "./refute.ts";
 import { simp_goal } from "./simp.ts";
 import { Unsupported } from "./translate.ts";
@@ -42,13 +44,21 @@ export type SolveOptions = Options & {
   engine: Omit<EngineOptions, "timeout" | "count">;
   verbose: boolean;
   dump: string | null;   // a directory for the problems, as JSON
+  refine: Refine | null; // partial proofs by a language model, for the holes the search leaves (refine.ts)
+};
+
+export type Refine = {
+  model: Model;
+  rounds: number;        // answers asked of the model, per hole
+  down: string | null;   // why the model can no longer be asked, once it cannot
 };
 
 export type Status = "filled" | "refused" | "not found" | "unsupported" | "error";
 
 // How a hole was filled: by {==} alone, by matches, {==} and rewriting with
-// no search, or by a search.
-export type How = "evaluation" | "rewriting" | "search";
+// no search, by a search, or by a model's partial proof whose holes were
+// filled in those ways.
+export type How = "evaluation" | "rewriting" | "search" | "refinement";
 
 // Why a hole was not: its def's statement is false at an instance; the time
 // ran out with the search still going; every term in the search space was
@@ -73,6 +83,12 @@ export type Report = {
   candidates: number;
   searches: number;
   steps: number;
+  // with --refine: the model's answers for the hole, what came of them in
+  // words, and for a hole not filled the best partial proof bend2 accepts
+  // (a term with ?TODOs, none of them known to have no proof)
+  asks: number;
+  refine: string | null;
+  partial: string | null;
 };
 
 // A hole, as the text before and after it.
@@ -182,6 +198,8 @@ export class Solver {
   // where bend2 fails with the first hole left as ?TODO
   private first: { spn: Err["spn"]; err: Err | null; books: Array<HoleInfo["book"] | undefined> } | null = null;
   // bend2 checks the file in under a tenth of a second
+  private cheap = false;
+  // and in a few milliseconds
   private quick = false;
   // above zero under a step whose hole waits with its matches (see solve)
   private hold = 0;
@@ -940,6 +958,222 @@ export class Solver {
     }
   }
 
+  // a hole as bend2 states it, in the words given to the model
+  private words(info: HoleInfo, stmt: boolean): HoleWords {
+    const n = info.bnd.length;
+    const show = (t: HoleInfo["goal"]): string | null => {
+      try {
+        return B.term_show(B.term_lower(t, n), -1, info.bnd.slice(), info.file);
+      } catch (e) {
+        if (!(e instanceof RangeError)) {
+          throw e;
+        }
+        return null;
+      }
+    };
+    return {
+      goal: show(info.goal),
+      scope: info.vars.filter(([i]) => visible(info, i)).map(([, a]) => B.quant_show(a.q) + a.k + " : " + (show(a.T) ?? "(a type too deep to print)")),
+      match: stmt ? info.pending.filter((i) => visible(info, i)).map((i) => info.bnd[i]) : null,
+    };
+  }
+
+  // One hole of a partial proof, filled as a hole of its own within
+  // `seconds`: what costs no search first, then the rounds.
+  private async sub(cs: Site, seconds: number): Promise<string | null> {
+    const end = performance.now() + seconds * 1000;
+    this.deadline = end;
+    try {
+      for (const bare of this.o.simp && this.cheap ? [true, false] : []) {
+        if (!bare && !this.o.forward) {
+          break;
+        }
+        this.bare = bare;
+        this.deadline = Math.min(end, performance.now() + Math.min(1, seconds / 8) * 1000);
+        try {
+          const s = await this.solve(cs, 0, 0, true);
+          if (s !== null) {
+            return s;
+          }
+        } catch (e) {
+          if (!(e instanceof TimeUp)) {
+            throw e;
+          }
+        } finally {
+          this.bare = false;
+          this.deadline = end;
+        }
+      }
+      for (let slice = Math.min(0.25, seconds); ; slice *= 4) {
+        const s = await this.solve(cs, 0, Math.min(slice, seconds), true);
+        if (s !== null) {
+          return s;
+        }
+        if ((await this.state(cs)).dead || slice >= seconds) {
+          return null;
+        }
+      }
+    } catch (e) {
+      if (!(e instanceof TimeUp)) {
+        throw e;
+      }
+      return this.states.get(cs.pre + "\u0000" + cs.post)?.solution ?? null;
+    }
+  }
+
+  // The hole the search left open, given to the model (refine.ts): each of
+  // its answers is a term for the hole that may have holes of its own.
+  // bend2 checks the term as it is, then every hole of it is filled as a
+  // hole of its own, all of them within the hole's --timeout once more. A
+  // term bend2 refuses, or holes that stay open, go back to the model with
+  // what bend2 says of them, for the next answer.
+  //
+  // `why`: what came of the search, in words.
+  private async refine(site: Site, st: State, info: HoleInfo, why: string): Promise<{ term: string | null; partial: string | null; asks: number; note: string }> {
+    const rf = this.o.refine as Refine;
+    const none = (note: string, asks: number = 0, partial: string | null = null) => ({ term: null, partial, asks, note });
+    if (rf.down !== null) {
+      return none("the model was not asked: " + rf.down);
+    }
+    const stmt = is_stmt(site);
+    const line = site.pre.slice(site.pre.lastIndexOf("\n") + 1);
+    // the column the term's later lines start at: the hole's, or for a hole
+    // inside an expression two past its line's
+    const pad = stmt ? line.length : line.length - line.trimStart().length + 2;
+    const text = site.pre + HOLE + site.post;
+    if (text.length > FILE_MOST) {
+      return none("the model was not asked: the file is too long to give it whole (" + String(Math.round(text.length / 1000)) + " kB)");
+    }
+    // a term as shown: its later lines without the hole's column
+    const flat = (t: string): string => t.split("\n").map((l, i) => i === 0 ? l : l.slice(Math.min(pad, l.length - l.trimStart().length))).join("\n");
+    const dir = path.dirname(this.file);
+    let ask = ask_first({
+      name: path.basename(this.file), text, def: B.name_show(info.file, info.def),
+      others: this.ws.files.filter((f) => f !== this.file).map((f) => ({ name: path.relative(dir, f), text: this.ws.get(f) })),
+      base: fs.readFileSync(B.BASE_BEND, "utf8"),
+      hole: this.words(info, stmt),
+      why,
+    });
+    const chat = rf.model.open(primer());
+    const dump = (round: number, what: string, body: string): void => {
+      if (this.o.dump !== null) {
+        fs.mkdirSync(this.o.dump, { recursive: true });
+        fs.writeFileSync(path.join(this.o.dump, info.def.replace(/[^A-Za-z0-9_.]/g, "_") + ".refine" + String(round) + "." + what + ".md"), body);
+      }
+    };
+    // (bend2's checks of a term are not what the time is for: a minute)
+    const accepted = async (t: string): Promise<boolean> => {
+      this.deadline = performance.now() + 60_000;
+      try {
+        return await this.accept(site, st, t);
+      } catch (e) {
+        if (!(e instanceof TimeUp)) {
+          throw e;
+        }
+        return false;
+      }
+    };
+    const refused = (): string => (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; ");
+    let asks = 0;
+    let note = "";
+    let said = "";
+    let best: { text: string; open: number } | null = null;
+    // what is said of a hole the answers did not fill
+    const left = (): string => note + (said === "" ? "" : "; the model adds: " + said);
+    for (let round = 1; round <= rf.rounds; round++) {
+      this.log("  asking " + rf.model.name + ", answer " + String(round) + " of " + String(rf.rounds));
+      dump(round, "ask", ask);
+      let reply: string;
+      try {
+        reply = await chat.say(ask);
+      } catch (e) {
+        if (!(e instanceof ModelError)) {
+          throw e;
+        }
+        // no later hole waits for a model that does not answer
+        rf.down = e.why;
+        return none((asks === 0 ? "the model could not be asked: " : left() + "; then the model could not be asked: ") + e.why, asks, best?.text ?? null);
+      }
+      asks += 1;
+      dump(round, "answer", reply);
+      const read = reply_term(reply, pad);
+      if (!read.ok) {
+        said = "";
+        this.log("    the answer is not a term: " + read.why);
+        note = "the model's last answer was not a term (" + read.why + ")";
+        ask = ask_again(read.why);
+        continue;
+      }
+      const skel = read.term;
+      said = read.said;
+      this.log("    its term:\n" + flat(skel).split("\n").map((l) => "      " + l).join("\n"));
+      this.candidates += 1;
+      if (!await accepted(skel)) {
+        this.refusals += 1;
+        this.log("    bend2 refuses it: " + refused());
+        note = "bend2 refused the model's last term";
+        ask = ask_refused(this.last_refusal);
+        continue;
+      }
+      // each hole in order, with the ones before it filled: the time left is
+      // shared among the holes still to try
+      const holes = holes_scan(skel);
+      const end = performance.now() + this.o.timeout * 1000;
+      let term = skel;
+      const open: Open[] = [];
+      let dead = false;
+      for (let i = 0, delta = 0; i < holes.length; i++) {
+        const off = holes[i] + delta;
+        const cs: Site = { pre: site.pre + term.slice(0, off), post: term.slice(off + TODO.length) + site.post };
+        const seconds = Math.max(0.5, (end - performance.now()) / 1000 / (holes.length - i));
+        const s = await this.sub(cs, seconds);
+        if (s !== null) {
+          term = term.slice(0, off) + s + term.slice(off + TODO.length);
+          delta += s.length - TODO.length;
+          continue;
+        }
+        const cst = this.states.get(cs.pre + "\u0000" + cs.post);
+        if (cst === undefined) {
+          open.push({ hole: null, why: "bend2 did not get to this hole in time." });
+          continue;
+        }
+        if (!cst.probe.ok) {
+          dead = true;
+          open.push({ hole: null, why: "bend2 has no goal for a hole here: " + cst.probe.why.split("\n")[0] });
+          continue;
+        }
+        const words = this.words(cst.probe.info, is_stmt(cs));
+        if (cst.dead && refute_goal(cst.probe.info)) {
+          dead = true;
+          open.push({ hole: words, why: "This goal is false at an instance of the variables in scope: nothing proves it, so the step that led here has to change." });
+        } else if (cst.dead) {
+          open.push({ hole: words, why: "The search tried every term it can build here: the goal needs a step it does not take." });
+        } else {
+          open.push({ hole: words, why: "The search found no term here in " + seconds.toFixed(0) + "s." });
+        }
+      }
+      this.log("    bend2 accepts it; " + String(holes.length - open.length) + " of " + String(holes.length) + " holes filled");
+      if (open.length === 0) {
+        // whole: the file must check with it, as with any term kept
+        if (await accepted(term)) {
+          return { term, partial: null, asks, note: "" };
+        }
+        this.log("    filled, bend2 refuses it: " + refused());
+        note = "bend2 refused the model's last term once its holes were filled";
+        ask = ask_refused(this.last_refusal);
+        continue;
+      }
+      note = String(open.length) + " of the " + String(holes.length) + " holes of the model's last term stayed open";
+      // the partial proof to show: no hole of it known to have no proof,
+      // and as few holes as any before
+      if (!dead && (best === null || open.length <= best.open)) {
+        best = { text: term, open: open.length };
+      }
+      ask = ask_open(flat(term), holes.length, open);
+    }
+    return none(left(), asks, best?.text ?? null);
+  }
+
   // Fills the ?TODO at `off` of `text`, the file's current text.
   async fill(text: string, off: number): Promise<Report> {
     const start = performance.now();
@@ -963,6 +1197,7 @@ export class Solver {
       } else if (this.o.simp && per < 0.1) {
         // (and where a check is a few milliseconds, the steps on the
         // hypotheses are taken from the first round on: see solve)
+        this.cheap = true;
         this.quick = per < QUICK;
         this.log("  bend2 checks the file in " + (per * 1000).toFixed(0) + " ms");
         // Twice: first with no step that leaves a hole (matches, {==} and
@@ -1012,33 +1247,53 @@ export class Solver {
         }
       }
     }
-    const done = (status: Status, reason: Reason | null, message: string | null): Report => ({
-      status, reason, goal, term, message,
-      how: term === null ? null : term === "{==}" ? "evaluation" : this.searches === 0 ? "rewriting" : "search",
+    // what came of the search
+    let how: How | null = term === null ? null : term === "{==}" ? "evaluation" : this.searches === 0 ? "rewriting" : "search";
+    let verdict: [Status, Reason | null, string | null];
+    if (term !== null) {
+      verdict = ["filled", null, null];
+    } else if (st === undefined) {
+      verdict = ["not found", "timeout", "bend2 did not get to the hole within " + String(this.o.timeout) + "s"];
+    } else if (!st.probe.ok) {
+      verdict = [st.probe.status, st.probe.status === "unsupported" ? "no goal" : "unreached", st.probe.why];
+    } else if (cex !== null) {
+      verdict = ["not found", "false", cex];
+    } else if (this.candidates > 0 && this.refusals === this.candidates) {
+      // refused: bend2 took none of the terms found, not even for one case
+      verdict = ["refused", "refused", this.last_refusal];
+    } else if (st.problem instanceof Unsupported && this.searches === 0) {
+      verdict = ["unsupported", "unsupported", "the goal has " + st.problem.why];
+    } else {
+      const out = timed_out || !st.dead;
+      verdict = ["not found", out ? "timeout" : "exhausted", (out ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space")
+        + (this.refusals === 0 ? "" : "; bend2 refused " + String(this.refusals) + " of the terms found, the last with:\n" + String(this.last_refusal))];
+    }
+    // and of the model's partial proofs, for a hole the search left that
+    // has a goal and is not known to be false
+    let asks = 0;
+    let note: string | null = null;
+    let partial: string | null = null;
+    if (term === null && this.o.refine !== null && st !== undefined && st.probe.ok && cex === null) {
+      const why = verdict[1] === "exhausted" ? "it tried every term it can build there, and none has the goal's type"
+        : verdict[1] === "refused" ? "bend2 refused every term it found"
+          : verdict[1] === "unsupported" ? "it was not run, since " + String(verdict[2]) + ", which it does not read"
+            : "it ran for " + String(this.o.timeout) + "s and found no term";
+      const r = await this.refine(site, st, st.probe.info, why);
+      asks = r.asks;
+      if (r.term !== null) {
+        term = r.term;
+        how = "refinement";
+        verdict = ["filled", null, null];
+      } else {
+        note = r.note;
+        partial = r.partial;
+      }
+    }
+    return {
+      status: verdict[0], reason: verdict[1], goal, term, message: verdict[2], how,
       seconds: (performance.now() - start) / 1000,
       candidates: this.candidates, searches: this.searches, steps: this.steps,
-    });
-    if (term !== null) {
-      return done("filled", null, null);
-    }
-    if (st === undefined) {
-      return done("not found", "timeout", "bend2 did not get to the hole within " + String(this.o.timeout) + "s");
-    }
-    if (!st.probe.ok) {
-      return done(st.probe.status, st.probe.status === "unsupported" ? "no goal" : "unreached", st.probe.why);
-    }
-    if (cex !== null) {
-      return done("not found", "false", cex);
-    }
-    // refused: bend2 took none of the terms found, not even for one case
-    if (this.candidates > 0 && this.refusals === this.candidates) {
-      return done("refused", "refused", this.last_refusal);
-    }
-    if (st.problem instanceof Unsupported && this.searches === 0) {
-      return done("unsupported", "unsupported", "the goal has " + st.problem.why);
-    }
-    const out = timed_out || !st.dead;
-    return done("not found", out ? "timeout" : "exhausted", (out ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space")
-      + (this.refusals === 0 ? "" : "; bend2 refused " + String(this.refusals) + " of the terms found, the last with:\n" + String(this.last_refusal)));
+      asks, refine: note, partial,
+    };
   }
 }

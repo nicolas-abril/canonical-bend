@@ -8,9 +8,12 @@ imports), and for each hole it asks bend2 for the goal, has Canonical search
 for a term, checks the term with bend2, and splices it in, or says why it
 could not.
 
-No language model is involved: the search is Canonical's, and every term kept
-was accepted by bend2's checker on the whole file, so soundness lives in
-bend2.
+No language model is involved unless one is asked for: the search is
+Canonical's, and every term kept was accepted by bend2's checker on the whole
+file, so soundness lives in bend2. With `--refine`, a hole the search leaves
+open is given to a language model, which writes the outline of the proof and
+leaves its steps as holes for the search ([below](#partial-proofs-from-a-language-model));
+its terms go through the same check.
 
 ```python
 def add_zero(n: Nat) -> {Nat.add(n, 0n) == n : Nat}:
@@ -50,6 +53,12 @@ tests/cases/nat_add_zero.bend:4:3 in add_zero: FILLED (0.31s, 3 searches, 2 cand
   a declaration may carry a quantity, and the search refuses an assignment
   that uses a variable more often than its quantity allows. A problem with no
   quantities searches exactly as upstream does.
+
+- **A language model, only when asked** (`--refine`). `src/refine.ts` has
+  what the model is told and how its answer is read, `src/primer.md` what it
+  is told of Bend 2, `src/model.ts` the two ways to reach it. The rest of the
+  tool does not depend on it, and the Anthropic SDK is loaded only when the
+  API is called.
 
 Earlier versions of this tool targeted Bend 3 and carried a hand port to Rust
 of [Canonical-min](https://github.com/chasenorman/Canonical-min), the
@@ -103,9 +112,22 @@ link it from a directory of your `PATH` to call it from anywhere.
                        equation between constructors, substitution
     --no-side-goals    a lemma's equation hypotheses are not left as holes of
                        their own: the search writes their proofs out itself
+    --refine           for a hole the search leaves open, ask a language model
+                       (Claude) for a partial proof: a term for the hole with
+                       ?TODOs of its own, which bend2 checks and the search
+                       fills. This sends the file, the files it imports and
+                       the goals to Anthropic
+    --refine-rounds N  answers asked of the model per hole (default 3)
+    --refine-model ID  the model (default claude-opus-5-5)
+    --refine-via HOW   api: the Anthropic API; claude: the claude command of
+                       Claude Code (default: api if a key is set, else claude)
+    --partial          with --refine: a hole still not filled is replaced by
+                       the best partial proof bend2 accepts, its open steps
+                       left as ?TODO
     --json             the report as JSON
     --verbose          the searches and every candidate, on stderr
     --dump DIR         write every problem given to Canonical to DIR, as JSON
+                       (and with --refine what the model was asked and said)
     --bend2 DIR        the bend2/ directory of a bendlang/bend checkout
     --engine PATH      the canonical-engine binary (default $CANONICAL_ENGINE,
                        then engine/target/release/canonical-engine)
@@ -123,7 +145,8 @@ For each hole the report gives its place, the term, and how it was found:
 
 - by **evaluation**: `{==}`, both sides compute to the same value;
 - by **matches and rewriting**, with no search;
-- by **search**.
+- by **search**;
+- by **a model's partial proof and search** (`--refine` only).
 
 A hole that was not filled comes with its goal and the reason:
 
@@ -151,7 +174,9 @@ hole (such a def is used by its type, so the fill holds only once that def
 is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
 `goal`, `term`, `message`, `rests`, the counts), the files `written`, and with
 `--dry-run` the `diff`. `status` is one of `filled`, `refused`, `not found`,
-`unsupported`, `error`.
+`unsupported`, `error`. With `--refine` a hole also has `asks` (the model's
+answers), `refine` (what came of them, for a hole not filled) and `partial`
+(the best partial proof bend2 accepts, or null).
 
 ## How it works
 
@@ -317,7 +342,110 @@ tests/cases/program_spec.bend:5:3 in double: FILLED (0.05s, 3 searches, 22 candi
       2n+double(np)
 ```
 
+## Partial proofs from a language model
+
+Canonical finds a term when the goal is a few steps away, and has no plan
+when it is not: which variable the induction is on, which lemma to rewrite
+with, which fact to state on the way. Lean's tactic has `refine` for that:
+the user writes the next step of the proof in a view, and the search goes on
+from there. `--refine` gives that seat to a language model.
+
+    canonical-bend FILE.bend --refine
+
+Nothing is asked while the search fills a hole. For a hole it leaves open:
+
+1. The model is given the file with the hole marked, the local files it
+   imports, the declarations of Base named around the hole, the goal and the
+   variables in scope as bend2 states them, the variables a `match` may take
+   there, and a primer on proofs in Bend 2 (`src/primer.md`).
+2. It answers with a term for the hole, which may have `?TODO`s of its own:
+   the outline of the proof, with its steps left open.
+3. bend2 checks the term as it is. Each of its holes is then filled as a hole
+   in its own right, by everything above (evaluation, rewriting, the steps on
+   the hypotheses, matches, search), all of them within the hole's
+   `--timeout` once more.
+4. A term bend2 refuses goes back to the model with bend2's message. If holes
+   stay open, the model gets the proof as it stands, with what the search
+   found written in, and the goal and scope of each open hole; a goal that is
+   false at an instance is said to be. It answers again, up to
+   `--refine-rounds` times (3 by default).
+
+The hole is filled when a term with no hole left checks with bend2 on the
+whole file, which is the test every term of the search passes: the model can
+be wrong, and then nothing of its answer is kept. Its term stands where the
+hole was and nowhere else: an answer that declares something, or has a hole
+that is not `?TODO`, is sent back unread by bend2.
+
+A hole that is still open after the last answer is reported as not filled,
+with the best partial proof bend2 accepted (the one with the fewest holes
+left, none of them known to be false) and, when the model named one, the
+lemma it found missing. `--partial` writes that partial proof in the hole's
+place, its open steps as `?TODO`, for a person or a later run to go on from.
+
+```
+$ canonical-bend suites/nng/nng.bend --hole le_total --timeout 5 --refine -n
+suites/nng/nng.bend:416:3 in le_total: filled by a model's partial proof and search (23.03s, 25 searches, 10 candidates, 49207 steps, 1 answer of the model)
+```
+
+**What is sent.** With `--refine`, the text of the file and of the local
+files it imports, and the goals of the holes, go to Anthropic. Without it
+nothing leaves the machine.
+
+**Credentials.** `--refine-via api` calls the Anthropic API through its SDK
+(`bun install` fetches it), with the credentials the SDK finds: a profile of
+`ant auth login`, or `ANTHROPIC_API_KEY`. `--refine-via claude` runs the
+`claude` command of Claude Code in print mode, with no tools, under the login
+it has. The default is `api` when a key is in the environment, and `claude`
+otherwise if the command is installed. The model is `claude-opus-5-5` unless
+`--refine-model` names another.
+
+### What it does on Canonical's suite
+
+The six problems of the Natural Number Game that the search leaves open
+([below](#on-canonicals-own-suite)) were run with `--refine` on 2026-12-08,
+as the suite runs them (each alone, the search held to Lean's premise list,
+5 s), with `claude-opus-5-5` through the `claude` command, once:
+
+| problem | | answers | seconds, the 5 s of search included |
+|---|---|---|---|
+| `add_sq` | filled | 1 | 49 |
+| `le_antisymm` | filled | 1 | 28 |
+| `le_total` | filled | 1 | 25 |
+| `le_two` | filled | 1 | 13 |
+| `le_mul_right` | filled | 1 | 16 |
+| `mul_left_cancel` | filled | 1 | 24 |
+
+    bun suites/run.ts suites/nng/nng.bend --timeout 5 --only le_total -- --refine
+
+That makes 74 of 74 with the model's part, against 68 without it; the Lean
+file leaves all six as `sorry`. Read it for what it is: one run, on textbook
+lemmas a model has seen proved many times, and each answer was a whole
+proof, checked by bend2, with no step left to the search. The model reads
+the whole file, so its proof may call a def above the hole that is not on
+the problem's premise list: three of the six proofs do (`le_antisymm` calls
+`add_right_eq_self`, `le_mul_right` `add_comm`, `mul_left_cancel`
+`add_right_cancel`), and three stay within Lean's list.
+`claude-haiku-5-5` filled the three it was tried on (`add_sq` at its second
+answer, after bend2 refused the first).
+
+The loop earns its keep where the model does not see the whole proof.
+`mul_comm` in `tests/cases/refine.bend` stands in a file with `add` and
+`mul` and no lemma about them. Of three answers, the first was accepted
+with two holes the search could not fill, the second was refused by bend2,
+and the third was accepted with one hole left, the fact
+`{add(q, add(p, mul(p, q))) == add(p, add(q, mul(p, q))) : Nat}`, with the
+model's remark that it needs a lemma the file does not have (`add_swap`, by
+an induction of its own). `--partial` wrote that proof: the statement is
+reduced to the one fact. What the model cannot do here is add the lemma: its
+term stands where the hole was.
+
+It was not run on BendHub: the packages would be sent to a third party.
+
 ## What to know
+
+- **With `--refine` a run is not reproducible.** The model's answers vary
+  from run to run, and so does what is filled; the terms kept are checked
+  all the same.
 
 - **bend2 counts uses.** A parameter is consumed at most once unless it is
   declared `+` (and an erased one, `-`, cannot be matched). The search knows:
@@ -406,7 +534,9 @@ the steps on the hypotheses (`--no-forward`), 67 without side goals
 and so do six that the Lean file leaves as `sorry` (`algorithm_2`, `one_pow`,
 `mul_pow`, `le_one`, `mul_right_eq_one`, `mul_ne_zero`). The six not filled
 (`add_sq`, `le_antisymm`, `le_total`, `le_two`, `le_mul_right`,
-`mul_left_cancel`) are `sorry` in the Lean file too.
+`mul_left_cancel`) are `sorry` in the Lean file too; with `--refine` a
+language model wrote a proof of each that bend2 accepts
+([above](#what-it-does-on-canonicals-suite)).
 
 The two do not play the same game, though. Lean's tactic hands its search
 `simp`, and the Lean file states the problems on Lean's own `Nat`, whose
@@ -430,7 +560,8 @@ for it here:
 | `simp` inside the unifier, with the lemmas given | rewriting before the search, its proof written out (`src/simp.ts`), and side goals: an equation a lemma asks for is left as a hole and proved after the lemma is chosen (`{==}`, rewriting, steps, a search of its own). Not done: rewriting inside a type while two types are unified |
 | recursors as premises | `match`, the induction hypothesis a guarded recursive call; a `match` on the result of a recursive call |
 | `monomorphize`: instances of type classes | nothing to do: Bend has no type classes. Templates are used at the types the goal names |
-| `count`: several proofs; `refine`: the proof finished by hand in a view | not done: the first term bend2 accepts is written, and what is not found stays `?TODO` with the reason said |
+| `refine`: the user writes the next step of the proof in a view, and the search goes on from there | `--refine`: a language model writes the next steps, as a term with `?TODO`s that bend2 checks and the search fills; `--partial` leaves what is not finished in the file, for a person or the next run |
+| `count`: several proofs | not done: the first term bend2 accepts is written |
 | `pi`, the `Canonical2` front end with a language model | not done |
 
 One thing here has no counterpart there: a statement is first evaluated at
@@ -439,7 +570,9 @@ leaves, and one that is false there gets no search.
 
 What Bend itself rules out: a proof cannot `match` after a statement (only a
 field of what was just opened), so a pair inside an expression hole stays
-closed (`le_total` needs that), and a linear hypothesis opened by a step is
+closed (`le_total` needs that, and the proof a model wrote for it takes the
+pair apart with a lambda-match, a form the search does not write there), and
+a linear hypothesis opened by a step is
 gone for the lemma that wanted it whole, which is why the hole's own search
 runs before its steps.
 
@@ -482,7 +615,11 @@ proved by rewriting alone, the steps on the hypotheses (`forward`: a clash
 of constructors, the fields of an equation, a witness read off the goal's
 constructor, a pair opened), and side goals (`side`: a lemma whose equation is
 proved after it, the cases of a recursive call, a constructor whose equation
-holds by `{==}`). `bun run typecheck` (after `bun install`) type
+holds by `{==}`). `--refine` is run with the model's answers read from a
+file (`tests/cases/refine.replies.json`, named by `$CANONICAL_BEND_REPLIES`):
+an answer that is no term, one bend2 refuses, a partial proof the search
+completes, and one that stays partial and is written by `--partial`. No test
+calls a model. `bun run typecheck` (after `bun install`) type
 checks `src/` against bend2's own types.
 
     bun tests/linear.ts

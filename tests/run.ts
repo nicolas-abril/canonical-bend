@@ -108,15 +108,19 @@ fs.rmSync(dir, { recursive: true, force: true });
 
 // What is written. uses_dep has one hole and imports dep/lemmas, which has
 // one; false_goal has a statement that is false at 0n.
-function cli(name: string, args: string[], check: (dir: string, out: string, code: number | null) => string | null): void {
+async function cli(name: string, args: string[], check: (dir: string, out: string, code: number | null) => string | null | Promise<string | null>,
+  env: Record<string, string> = {}): Promise<void> {
   if (only.length > 0 && !only.includes(name)) {
     return;
   }
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "canonical-bend-test-"));
   fs.cpSync(path.join(HERE, "cases"), d, { recursive: true });
-  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), ...args.map((x) => x.replace("DIR", d))], { cwd: d, stdout: "pipe", stderr: "pipe" });
+  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), ...args.map((x) => x.replace("DIR", d))], {
+    cwd: d, stdout: "pipe", stderr: "pipe",
+    env: { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replace("DIR", d)])) },
+  });
   const out = proc.stdout.toString();
-  const why = check(d, out, proc.exitCode);
+  const why = await check(d, out, proc.exitCode);
   process.stdout.write((why === null ? "ok    " : "FAIL  ") + name + "\n");
   if (why !== null) {
     failed += 1;
@@ -125,27 +129,42 @@ function cli(name: string, args: string[], check: (dir: string, out: string, cod
   fs.rmSync(d, { recursive: true, force: true });
 }
 const holes = (d: string, f: string): number => fs.readFileSync(path.join(d, f), "utf8").split("?TODO").length - 1;
-cli("cli_default", ["uses_dep.bend"], (d, out, code) =>
+await cli("cli_default", ["uses_dep.bend"], (d, out, code) =>
   code !== 0 ? "exit " + String(code)
     : holes(d, "uses_dep.bend") !== 0 || holes(d, "dep/lemmas.bend") !== 0 ? "a ?TODO is left"
     : !out.includes("2 of 2 holes filled") || !out.includes("wrote dep/lemmas.bend, uses_dep.bend") ? "the summary" : null);
-cli("cli_dry_run", ["uses_dep.bend", "--dry-run"], (d, out, code) =>
+await cli("cli_dry_run", ["uses_dep.bend", "--dry-run"], (d, out, code) =>
   code !== 0 ? "exit " + String(code)
     : holes(d, "uses_dep.bend") !== 1 || holes(d, "dep/lemmas.bend") !== 1 ? "a file was written"
     : !out.includes("--- uses_dep.bend\n+++ uses_dep.bend\n@@ -4,4 +4,") || !out.includes("-  ?TODO\n+  match n:") ? "the diff"
     : !out.includes("dry run: nothing written") ? "the summary" : null);
-cli("cli_no_deps", ["uses_dep.bend", "--no-deps"], (d, out, code) =>
+await cli("cli_no_deps", ["uses_dep.bend", "--no-deps"], (d, out, code) =>
   code !== 0 ? "exit " + String(code)
     : holes(d, "uses_dep.bend") !== 0 || holes(d, "dep/lemmas.bend") !== 1 ? "the wrong files were written"
     : !out.includes("1 of 1 hole filled") || !out.includes("1 ?TODO in the files it imports were left") ? "the summary" : null);
-cli("cli_out", ["uses_dep.bend", "--out", "DIR/filled.bend"], (d, out, code) =>
+await cli("cli_out", ["uses_dep.bend", "--out", "DIR/filled.bend"], (d, out, code) =>
   code !== 0 ? "exit " + String(code)
     : holes(d, "uses_dep.bend") !== 1 || holes(d, "dep/lemmas.bend") !== 1 || holes(d, "filled.bend") !== 0 ? "the wrong files were written" : null);
-cli("cli_false", ["false_goal.bend", "--json"], (d, out, code) => {
+await cli("cli_false", ["false_goal.bend", "--json"], (d, out, code) => {
   const h = JSON.parse(out).holes[0];
   return code !== 1 ? "exit " + String(code)
     : h.reason !== "false" || !String(h.message).includes("add_one(0n) would prove {1n == 0n : Nat}") ? "the reason: " + String(h.reason)
     : h.seconds > 2 ? "a search was run" : null;
 });
+// --refine, with the model's answers read from a file: for the first hole
+// one that is no term, one bend2 refuses, then a match whose cases the
+// search fills; for the second a match whose cases stay open, which
+// --partial writes, and then no answer at all.
+await cli("cli_refine", ["refine.bend", "--split-depth", "0", "--timeout", "2", "--refine", "--partial", "--json"], async (d, out, code) => {
+  const hs = JSON.parse(out).holes;
+  return code !== 1 ? "exit " + String(code)
+    : hs[0].status !== "filled" || hs[0].how !== "refinement" || hs[0].asks !== 3 ? "the first hole: " + JSON.stringify(hs[0])
+    : hs[1].status !== "not found" || hs[1].asks !== 1 || !String(hs[1].partial).startsWith("match a:") || !String(hs[1].refine).includes("no answer is left")
+      ? "the second hole: " + JSON.stringify(hs[1])
+    : holes(d, "refine.bend") !== 2 ? "the partial proof was not written"
+    : await bend_check(path.join(d, "refine.bend"));
+}, { CANONICAL_BEND_REPLIES: "DIR/refine.replies.json" });
+// without --refine nothing is asked, and --partial alone is refused
+await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");
 process.exit(failed === 0 ? 0 : 1);

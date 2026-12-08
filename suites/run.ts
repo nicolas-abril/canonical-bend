@@ -5,13 +5,14 @@
 // its type). A def's premises are read from the `# premises:` comment above
 // it and given with --only-premises, as upstream's `canonical [a, b]` does;
 // --all-premises lets the search use every def above the hole instead. ARGS
-// go to canonical-bend as they are.
+// go to canonical-bend as they are (with --refine among them a problem is
+// given the time the model's answers take).
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as child from "node:child_process";
 
 type Problem = { name: string; line: number; lean: string; premises: string[] };
-type Result = Problem & { status: string; seconds: number; wall: number; candidates: number; steps: number; term: string | null };
+type Result = Problem & { status: string; how: string | null; asks: number; seconds: number; wall: number; candidates: number; steps: number; term: string | null };
 
 const argv = process.argv.slice(2);
 const rest = argv.includes("--") ? argv.splice(argv.indexOf("--")).slice(1) : [];
@@ -77,7 +78,7 @@ for (const p of todo) {
     args.push("--premise", x);
   }
   const t0 = Date.now();
-  const run = child.spawnSync(process.execPath, args.concat(rest), { encoding: "utf8", timeout: (timeout * 2 + 30) * 1000, maxBuffer: 1 << 26 });
+  const run = child.spawnSync(process.execPath, args.concat(rest), { encoding: "utf8", timeout: (timeout * 2 + 30 + (rest.includes("--refine") ? 3600 : 0)) * 1000, maxBuffer: 1 << 26 });
   const wall = (Date.now() - t0) / 1000;
   let hole: Record<string, unknown> = { status: "crash" };
   try {
@@ -86,17 +87,20 @@ for (const p of todo) {
   } catch {
     // the status stays "crash"
   }
-  const r: Result = { ...p, status: String(hole.status), seconds: Number(hole.seconds ?? wall), wall,
+  const r: Result = { ...p, status: String(hole.status), how: typeof hole.how === "string" ? hole.how : null, asks: Number(hole.asks ?? 0),
+    seconds: Number(hole.seconds ?? wall), wall,
     candidates: Number(hole.candidates ?? 0), steps: Number(hole.steps ?? 0), term: typeof hole.term === "string" ? hole.term : null };
   results.push(r);
-  console.log(r.name.padEnd(22) + r.status.padEnd(12) + r.seconds.toFixed(2).padStart(7) + "s   lean: " + r.lean);
+  console.log(r.name.padEnd(22) + r.status.padEnd(12) + r.seconds.toFixed(2).padStart(7) + "s   "
+    + (r.asks === 0 ? "" : "model: " + String(r.asks) + (r.asks === 1 ? " answer   " : " answers   ")) + "lean: " + r.lean);
 }
 
 const filled = results.filter((r) => r.status === "filled");
 const times = filled.map((r) => r.seconds).sort((a, b) => a - b);
 const lean = results.filter((r) => r.lean.startsWith("canonical"));
 console.log("");
-console.log(`${filled.length} of ${results.length} filled within ${timeout}s` + (times.length === 0 ? "" :
+const refined = filled.filter((r) => r.how === "refinement").length;
+console.log(`${filled.length} of ${results.length} filled within ${timeout}s` + (refined === 0 ? "" : `, ${refined} of them from a model's partial proof`) + (times.length === 0 ? "" :
   ` (median ${times[times.length >> 1].toFixed(2)}s, slowest ${times[times.length - 1].toFixed(2)}s)`));
 if (lean.length > 0) {
   console.log(`of the ${lean.length} the Lean file solves with canonical: ${lean.filter((r) => r.status === "filled").length}; ` +

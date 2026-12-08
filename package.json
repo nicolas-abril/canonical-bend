@@ -1,6 +1,6 @@
 {
   "name": "canonical-bend",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Fills the ?TODO holes of Bend 2 files with terms found by Canonical and checked by bend2",
   "license": "MIT",
   "private": true,
@@ -19,5 +19,8 @@
   "devDependencies": {
     "@types/bun": "^1.3.0",
     "typescript": "^5.8.0"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^1.18.0"
   }
 }
