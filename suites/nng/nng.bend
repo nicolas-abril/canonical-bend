@@ -9,8 +9,11 @@
 # The arithmetic is Lean's, not Base's: add, mul and pow recurse on their
 # second argument, so the same lemmas need induction as in Lean (zero_add
 # does, add_zero does not). Every parameter is `+`, Lean not counting uses,
-# but the hypotheses that are functions, pairs or sums (an implication, a
-# Le, an Or): bend2 admits many uses of data only.
+# but the hypotheses that are functions or sums (an implication, an Or):
+# bend2 admits many uses of data only. Le is data: a pair of a number and an
+# equation about it (Sigma at the level of data, not Base's Exists, whose
+# pair is used once, so that a witness taken from a hypothesis could not go
+# both into the new witness and into the lemma that proves it right).
 #
 # What has no Lean twin here, and what changed:
 # - a hypothesis `P → Q` in a statement is a parameter of the def;
@@ -62,8 +65,8 @@ def is_zero(n: Nat) -> Type:
     case 1n+p:
       Empty
 
-def Le(a: Nat, b: Nat) -> Type:
-  Exists(Nat, c => {b == add(a, c) : Nat})
+def Le(a: Nat, b: Nat) -> Data:
+  Sigma<&2, &2, Nat, c => {b == add(a, c) : Nat}>
 
 def pred_succ(+n: Nat) -> {pred(1n+n) == n : Nat}:
   {==}
@@ -387,17 +390,17 @@ def le_succ_self(+x: Nat) -> Le(x, 1n+x):
 
 # lean: canonical
 # premises:
-def le_trans(+x: Nat, +y: Nat, +z: Nat, hxy: Le(x, y), hyz: Le(y, z)) -> Le(x, z):
+def le_trans(+x: Nat, +y: Nat, +z: Nat, +hxy: Le(x, y), +hyz: Le(y, z)) -> Le(x, z):
   ?TODO
 
 # lean: canonical [succ_ne_zero, If]
 # premises: succ_ne_zero
-def le_zero(+x: Nat, hx: Le(x, 0n)) -> {x == 0n : Nat}:
+def le_zero(+x: Nat, +hx: Le(x, 0n)) -> {x == 0n : Nat}:
   ?TODO
 
 # lean: sorry
 # premises: add_assoc add_right_eq_zero add_left_eq_self
-def le_antisymm(+x: Nat, +y: Nat, hxy: Le(x, y), hyx: Le(y, x)) -> {x == y : Nat}:
+def le_antisymm(+x: Nat, +y: Nat, +hxy: Le(x, y), +hyx: Le(y, x)) -> {x == y : Nat}:
   ?TODO
 
 # lean: canonical
@@ -412,17 +415,17 @@ def le_total(+x: Nat, +y: Nat) -> Or(Le(x, y), Le(y, x)):
 
 # lean: canonical [Nat.le.dest, Nat.le.intro, Nat.succ.inj, Nat.succ_add]
 # premises: succ_inj succ_add
-def succ_le_succ(+x: Nat, +y: Nat, h: Le(1n+x, 1n+y)) -> Le(x, y):
+def succ_le_succ(+x: Nat, +y: Nat, +h: Le(1n+x, 1n+y)) -> Le(x, y):
   ?TODO
 
 # lean: sorry
 # premises: le_zero succ_le_succ
-def le_one(+x: Nat, hx: Le(x, 1n)) -> Or({x == 0n : Nat}, {x == 1n : Nat}):
+def le_one(+x: Nat, +hx: Le(x, 1n)) -> Or({x == 0n : Nat}, {x == 1n : Nat}):
   ?TODO
 
 # lean: sorry
 # premises: le_one succ_le_succ
-def le_two(+x: Nat, hx: Le(x, 2n)) -> Or({x == 0n : Nat}, Or({x == 1n : Nat}, {x == 2n : Nat})):
+def le_two(+x: Nat, +hx: Le(x, 2n)) -> Or({x == 0n : Nat}, Or({x == 1n : Nat}, {x == 2n : Nat})):
   ?TODO
 
 # Advanced multiplication world
@@ -430,7 +433,7 @@ def le_two(+x: Nat, hx: Le(x, 2n)) -> Or({x == 0n : Nat}, Or({x == 1n : Nat}, {x
 
 # lean: canonical -simp [Nat.le.dest, Nat.le.intro, add_mul]
 # premises: add_mul
-def mul_le_mul_right(+a: Nat, +b: Nat, +t: Nat, h: Le(a, b)) -> Le(mul(a, t), mul(b, t)):
+def mul_le_mul_right(+a: Nat, +b: Nat, +t: Nat, +h: Le(a, b)) -> Le(mul(a, t), mul(b, t)):
   ?TODO
 
 # lean: canonical

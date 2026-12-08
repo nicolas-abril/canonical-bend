@@ -7,6 +7,7 @@
 // if it is a premise, its type.
 
 import { B, type HTerm, type LTerm, type Name } from "./bend.ts";
+import { mentions } from "./forward.ts";
 import { sub_vars, visible, type HoleInfo } from "./holes.ts";
 import * as IR from "./ir.ts";
 import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, quantity, scope_nil, type Scope } from "./translate.ts";
@@ -28,6 +29,7 @@ export type Problem = {
   tr: Translator;
   locals: Map<string, number>;   // a local's IR name to its context index
   ihs: Map<string, IH>;
+  gctrs: Map<string, Name>;   // the goal's constructors at the goal's type, by their names in the problem
   binders: string[];             // the IR names of the goal's own binders
   notes: string[];
 };
@@ -151,6 +153,36 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
     }
   }
 
+  // The goal's own constructors with their parameters filled in from the
+  // goal (what Lean's front end calls destructing the goal). A field's type
+  // that speaks of the fields before it, like the equation about a witness,
+  // is then part of the problem's statement, and the search computes with
+  // it; through the constructor's general type it would be a type the search
+  // builds, which it does not compute in.
+  const gctrs = new Map<string, Name>();
+  tr.guard(() => {
+    const G = B.term_force(B.term_wnf(book, info.goal));
+    if (G.$ !== "ADT") {
+      return;
+    }
+    for (const ctr of B.book_adt(book, G, info.ctx).c.slice(0, 4)) {
+      let tel = B.tele_fill(book, ctr.T, G.x, info.ctx);
+      let dependent = false;
+      for (let j = 0; j < ctr.n; j++) {
+        const all = B.tele_head(book, tel, info.ctx);
+        dependent = dependent || mentions(B.term_lower(all.A, info.bnd.length + j), info.bnd.length, info.bnd.length + j);
+        tel = all.B(B.Var(all.k, info.bnd.length + j));
+      }
+      if (dependent) {
+        tr.guard(() => {
+          const name = "%ctr" + String(gctrs.size);
+          params.push(IR.decl(name, tr.type(B.tele_fill(book, ctr.T, G.x, info.ctx), sc)));
+          gctrs.set(name, ctr.k);
+        }, () => {});
+      }
+    }
+  }, () => {});
+
   tr.lossy = false;
 
   // premises: the defs the goal and the context name, the equality lemmas,
@@ -196,7 +228,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
 
   const lets = tr.lets();
   const decl = IR.decl("goal", { params: params.concat(goal.params), lets, spine: goal.spine });
-  return { decl, tr, locals, ihs, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
+  return { decl, tr, locals, ihs, gctrs, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
 }
 
 // Printing
@@ -263,6 +295,10 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
     if (ih !== undefined) {
       const pre = ih.prefix.concat([ih.y]).map((c) => B.term_lower(c, bnd.length));
       return app(lt({ $: "Ref", k: info.def }), pre.concat(args()));
+    }
+    const gc = p.gctrs.get(s.head);
+    if (gc !== undefined) {
+      return lt({ $: "Ctr", k: gc, x: args() });
     }
     const g = p.tr.globals.get(s.head);
     if (g !== undefined) {

@@ -39,6 +39,7 @@ const CASES: Array<[string, string[], string[], number?]> = [
   ["opaque", ["filled", "filled", "filled"], []],
   ["word_goal", ["not found"], ["--timeout", "3"]],
   ["rewrite", ["filled", "filled", "filled", "filled", "filled"], [], 8],
+  ["forward", ["filled", "filled", "filled", "filled", "filled"], []],
 ];
 
 const B = await import(path.join(BEND, "bend.ts"));

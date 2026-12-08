@@ -152,11 +152,15 @@ class Rewriter {
   private readonly spent = new Map<number, number>();
   private readonly quant = new Map<number, string>();
 
-  constructor(private readonly info: HoleInfo, private readonly taken: Set<string>, private readonly counted: boolean) {
+  constructor(private readonly info: HoleInfo, private readonly taken: Set<string>, private readonly counted: boolean, gone: Set<number>) {
     this.book = info.book;
     this.d = info.bnd.length;
     for (const [i, a] of info.vars) {
       this.quant.set(i, a.q.$);
+    }
+    // what the term around the hole consumed already
+    for (const i of gone) {
+      this.spent.set(i, 1);
     }
   }
 
@@ -373,6 +377,9 @@ class Rewriter {
   }
 
   // A hypothesis that is an equation.
+  // the variables a hypothesis replaces, each with the ones its replacement names
+  private readonly replaced = new Map<number, number[]>();
+
   hypothesis(i: number, k: Name, T: HTerm): void {
     let eq: Eq | null;
     try {
@@ -390,10 +397,35 @@ class Rewriter {
     const va = B.term_strip(na);
     const vb = B.term_strip(nb);
     let flip = false;
-    if (va.$ === "Var" && !this.occurs(va.i, nb)) {
+    // a variable is replaced by the other side unless that leads back to it
+    // through the variables already replaced (y by add(x, f), then x by
+    // add(y, g), would never end)
+    const free = (x: number, t: HTerm): boolean => {
+      const vs: number[] = [];
+      this.vars(t, vs);
+      const seen = new Set<number>();
+      for (let v = vs.pop(); v !== undefined; v = vs.pop()) {
+        if (v === x) {
+          return false;
+        }
+        if (!seen.has(v)) {
+          seen.add(v);
+          vs.push(...(this.replaced.get(v) ?? []));
+        }
+      }
+      return true;
+    };
+    const replace = (x: number, t: HTerm): void => {
+      const vs: number[] = [];
+      this.vars(t, vs);
+      this.replaced.set(x, vs);
+    };
+    if (va.$ === "Var" && free(va.i, nb)) {
       flip = false;
-    } else if (vb.$ === "Var" && !this.occurs(vb.i, na)) {
+      replace(va.i, nb);
+    } else if (vb.$ === "Var" && free(vb.i, na)) {
       flip = true;
+      replace(vb.i, na);
     } else if (va.$ === "Var" || vb.$ === "Var") {
       return;
     } else {
@@ -556,13 +588,13 @@ class Rewriter {
 // The goal of the hole, rewritten: a proof, or a proof around one hole, or
 // null when nothing rewrites (or the goal is no equation, or the terms grow
 // past the bounds). `live`: uses count at the hole.
-export function simp_goal(info: HoleInfo, opts: Options, live: boolean, taken: Set<string>, stmt: boolean): Simp | null {
+export function simp_goal(info: HoleInfo, opts: Options, live: boolean, taken: Set<string>, stmt: boolean, gone: Set<number> = new Set()): Simp | null {
   const book = info.book;
   if (book.tlds["Equal.cong"]?.$ !== "Def" || book.tlds["Equal.trans"]?.$ !== "Def" || book.tlds["Equal.sym"]?.$ !== "Def") {
     return null;
   }
   const d = info.bnd.length;
-  const rw = new Rewriter(info, taken, live);
+  const rw = new Rewriter(info, taken, live, gone);
   try {
     const goal = B.term_force(B.term_wnf(book, info.goal));
     if (goal.$ !== "Eql") {

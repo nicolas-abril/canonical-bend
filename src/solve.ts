@@ -23,6 +23,7 @@ import * as path from "node:path";
 
 import { B, type Err } from "./bend.ts";
 import { engine_run, type EngineOptions } from "./engine.ts";
+import { forward_steps, type Forward } from "./forward.ts";
 import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
 import { refute } from "./refute.ts";
@@ -36,6 +37,7 @@ export type SolveOptions = Options & {
   pairs: boolean;        // splits on two variables at once
   split_depth: number;   // nested case splits
   simp: boolean;         // rewriting with the equations at hand
+  forward: boolean;      // steps on the hypotheses before the search (forward.ts)
   engine: Omit<EngineOptions, "timeout" | "count">;
   verbose: boolean;
   dump: string | null;   // a directory for the problems, as JSON
@@ -85,6 +87,9 @@ type State = {
   refl: boolean;         // {==} was offered
   // the goal rewritten, as a proof around one hole (null: nothing to rewrite)
   simp: { skel: string; hole: number; ok: boolean | null; spent: number[] } | null | undefined;
+  // the steps on the hypotheses that can be taken here: the first one bend2
+  // accepts stands, and the search goes on at the hole it leaves
+  forward: Array<Forward & { ok: boolean | null }> | undefined;
   exhausted: boolean;
   tried: number;
   refused: Set<string>;
@@ -101,6 +106,37 @@ function indent(s: Site): number {
   return s.pre.length - (s.pre.lastIndexOf("\n") + 1);
 }
 
+// The constructors of the goal's datatype that `{==}` in every field fills:
+// each field an equation, both sides the same value.
+function trivial(info: HoleInfo): string[] {
+  const out: string[] = [];
+  try {
+    const G = B.term_force(B.term_wnf(info.book, info.goal));
+    if (G.$ !== "ADT") {
+      return out;
+    }
+    for (const ctr of B.book_adt(info.book, G, info.ctx).c) {
+      let tel = B.tele_fill(info.book, ctr.T, G.x, info.ctx);
+      let ok = ctr.n > 0;
+      for (let j = 0; ok && j < ctr.n; j++) {
+        const all = B.tele_head(info.book, tel, info.ctx);
+        const F = B.term_force(B.term_wnf(info.book, all.A));
+        ok = all.q.$ !== "None" && F.$ === "Eql" && B.term_compare("EQ", info.book, F.a, F.b, info.bnd.length);
+        tel = all.B(B.Rfl());
+      }
+      if (ok) {
+        out.push(B.name_show(info.file, ctr.k) + "{" + Array.from({ length: ctr.n }, () => "{==}").join(", ") + "}");
+      }
+    }
+  } catch (e) {
+    // a goal bend2 cannot evaluate: nothing is offered
+    if (!(e instanceof RangeError) && !(typeof e === "object" && e !== null && (e as { $?: string }).$ === "Err")) {
+      throw e;
+    }
+  }
+  return out;
+}
+
 export class Solver {
   private readonly states = new Map<string, State>();
   private deadline = 0;
@@ -113,6 +149,10 @@ export class Solver {
   // the holes rewriting left, each with the linear variables the proof
   // around it consumes: they are not rewritten again
   private readonly rewritten = new Map<string, Set<number>>();
+  // the steps already taken on the way to a hole
+  private readonly forwarded = new Map<string, Set<string>>();
+  // and the hypotheses those steps consumed
+  private readonly spent = new Map<string, Set<string>>();
 
   constructor(private readonly ws: Workspace, private readonly file: string, private readonly o: SolveOptions) {}
 
@@ -202,7 +242,7 @@ export class Solver {
       const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, refl: false, simp: undefined, exhausted: false, tried: 0, refused: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, simp: undefined, forward: undefined, exhausted: false, tried: 0, refused: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -217,7 +257,7 @@ export class Solver {
             && e.def === info.def && e.spn !== undefined && e.spn.beg === mark.err?.spn?.beg;
         }
         try {
-          st.problem = problem_build(info, this.o, st.live, this.rewritten.get(key));
+          st.problem = problem_build(info, this.o, st.live, this.gone(key, info));
         } catch (e) {
           // what is left to refuse: a goal bend2 itself cannot evaluate
           if (e instanceof Unsupported) {
@@ -381,7 +421,9 @@ export class Solver {
 
   // Tries to fill the site, every search bounded by `slice` seconds (none
   // at all when it is 0).
-  private async solve(site: Site, depth: number, slice: number): Promise<string | null> {
+  // `sub`: the hole is one a step left, and the hole it came from has more
+  // to try.
+  private async solve(site: Site, depth: number, slice: number, sub: boolean = false): Promise<string | null> {
     this.tick();
     const st = await this.state(site);
     if (st.solution !== null || st.dead || !st.probe.ok) {
@@ -412,11 +454,23 @@ export class Solver {
         }
         st.refused.add("{==}");
       }
+      // and a constructor of the goal whose fields are all equations that
+      // hold by evaluation: the search would write their sides out, a
+      // literal as its successors
+      for (const text of eq ? [] : trivial(info)) {
+        this.log("    first: " + text);
+        if (await this.accept(site, st, text, true)) {
+          this.candidates += 1;
+          st.solution = text;
+          return st.solution;
+        }
+        st.refused.add(text);
+      }
       st.refl = true;
     }
     if (st.simp === undefined) {
       const r = this.o.simp && !this.rewritten.has(site.pre + "\u0000" + site.post)
-        ? simp_goal(info, this.o, st.live, st.taken, is_stmt(site)) : null;
+        ? simp_goal(info, this.o, st.live, st.taken, is_stmt(site), this.gone(site.pre + "\u0000" + site.post, info)) : null;
       if (r !== null && r.hole === null) {
         this.log("    rewriting, " + String(r.steps) + " steps: " + r.text);
         this.candidates += 1;
@@ -434,15 +488,63 @@ export class Solver {
     if (st.splits === null) {
       st.splits = depth < this.o.split_depth && is_stmt(site) ? this.splits(site, st, info) : [];
     }
-    if (st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
+    // the steps on the hypotheses: a step that stands is where the search
+    // goes on, in place of this hole's own
+    const key = site.pre + "\u0000" + site.post;
+    if (st.forward === undefined) {
+      st.forward = this.o.forward && is_stmt(site)
+        ? forward_steps(info, st.taken, indent(site), this.forwarded.get(key) ?? new Set(), this.spent.get(key) ?? new Set()).map((f) => ({ ...f, ok: null })) : [];
+    }
+    let stands = false;
+    for (const f of st.forward) {
+      if (f.ok === false) {
+        continue;
+      }
+      if (f.ok === null) {
+        if (f.hole === null) {
+          this.candidates += 1;
+        }
+        f.ok = await this.accept(site, st, f.text);
+        this.log("  " + f.what + (f.ok ? "" : ": bend2 refuses it\n      " + f.text.split("\n")[0] + "\n      "
+          + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; ")));
+        if (!f.ok) {
+          if (f.hole === null) {
+            this.refusals += 1;
+          }
+          continue;
+        }
+      }
+      if (f.hole === null) {
+        st.solution = f.text;
+        return st.solution;
+      }
+      const cs: Site = { pre: site.pre + f.text.slice(0, f.hole), post: f.text.slice(f.hole + TODO.length) + site.post };
+      this.forwarded.set(cs.pre + "\u0000" + cs.post, new Set([...(this.forwarded.get(key) ?? []), f.tag]));
+      this.spent.set(cs.pre + "\u0000" + cs.post, new Set([...(this.spent.get(key) ?? []), ...f.spent]));
+      const s = await this.solve(cs, depth, slice, sub || st.splits.length > 0);
+      if (s !== null) {
+        const text = f.text.slice(0, f.hole) + s + f.text.slice(f.hole + TODO.length);
+        if (await this.accept(site, st, text)) {
+          st.solution = text;
+          return text;
+        }
+        f.ok = false;
+      } else if ((await this.state(cs)).dead) {
+        f.ok = false;
+      } else {
+        stands = true;
+        break;
+      }
+    }
+    if (!stands && st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
       // with nothing else to try, the search may as well take all the time
-      await this.direct(site, st, info, st.problem, st.splits.length === 0 && st.simp === null && depth === 0 ? this.remaining() : slice);
+      await this.direct(site, st, info, st.problem, st.splits.length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice);
       if (st.solution !== null) {
         return st.solution;
       }
     }
     // the goal rewriting left, searched as a hole of its own
-    if (st.simp !== null && st.simp.ok !== false) {
+    if (!stands && st.simp !== null && st.simp.ok !== false) {
       const sm = st.simp;
       if (sm.ok === null) {
         sm.ok = await this.accept(site, st, sm.skel);
@@ -453,7 +555,8 @@ export class Solver {
       if (sm.ok) {
         const cs: Site = { pre: site.pre + sm.skel.slice(0, sm.hole), post: sm.skel.slice(sm.hole + TODO.length) + site.post };
         this.rewritten.set(cs.pre + "\u0000" + cs.post, new Set(sm.spent));
-        const s = await this.solve(cs, Math.max(depth, 1), slice);
+        this.inherit(key, cs);
+        const s = await this.solve(cs, Math.max(depth, 1), slice, true);
         if (s !== null) {
           const text = sm.skel.slice(0, sm.hole) + s + sm.skel.slice(sm.hole + TODO.length);
           if (await this.accept(site, st, text)) {
@@ -481,6 +584,7 @@ export class Solver {
       for (let delta = 0; done < sp.holes.length; done++) {
         const off = sp.holes[done] + delta;
         const cs: Site = { pre: site.pre + text.slice(0, off), post: text.slice(off + TODO.length) + site.post };
+        this.inherit(key, cs);
         const s = await this.solve(cs, depth + 1, slice);
         if (s === null) {
           if ((await this.state(cs)).dead) {
@@ -499,8 +603,28 @@ export class Solver {
         sp.ok = false;
       }
     }
-    st.dead = st.exhausted && st.splits.every((sp) => sp.ok === false) && (st.simp === null || st.simp.ok === false);
+    st.dead = !stands && st.exhausted && st.splits.every((sp) => sp.ok === false) && (st.simp === null || st.simp.ok === false);
     return null;
+  }
+
+  // the variables of the hole's context that the term around it consumed
+  private gone(key: string, info: HoleInfo): Set<number> {
+    const out = new Set(this.rewritten.get(key) ?? []);
+    const names = this.spent.get(key);
+    for (const [i, a] of names === undefined ? [] : info.vars) {
+      if (names !== undefined && names.has(a.k) && visible(info, i)) {
+        out.add(i);
+      }
+    }
+    return out;
+  }
+
+  // a hole under `key`'s has lost the hypotheses the steps above it consumed
+  private inherit(key: string, cs: Site): void {
+    const up = this.spent.get(key);
+    if (up !== undefined) {
+      this.spent.set(cs.pre + "\u0000" + cs.post, up);
+    }
   }
 
   // Fills the ?TODO at `off` of `text`, the file's current text.

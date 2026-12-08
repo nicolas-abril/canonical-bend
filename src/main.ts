@@ -36,6 +36,9 @@ holes filled. Says how each hole was filled, or why it was not.
                      bend2 refuses them one by one
   --no-simp          no rewriting of an equation's sides with the equations
                      at hand (premises, hypotheses, induction hypotheses)
+  --no-forward       no steps on the hypotheses before the search: opening
+                     the ones with one constructor, the consequences of an
+                     equation between constructors, substitution
   --json             the report as JSON
   --verbose          the searches, on stderr
   --dump DIR         write every problem given to Canonical to DIR, as JSON
@@ -69,7 +72,7 @@ function args_parse(argv: string[]): Args {
   const a: Args = {
     file: "", holes: [], dry: false, deps: true, out: null, json: false, bend2: undefined, engine: undefined,
     solve: {
-      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
+      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
     },
   };
@@ -101,6 +104,7 @@ function args_parse(argv: string[]): Args {
       case "--split-depth": a.solve.split_depth = number(0, true); break;
       case "--no-linear": a.solve.linear = false; break;
       case "--no-simp": a.solve.simp = false; break;
+      case "--no-forward": a.solve.forward = false; break;
       case "-n": case "--dry-run": a.dry = true; break;
       case "--no-deps": a.deps = false; break;
       // what --in-place asked for is what is done without it
