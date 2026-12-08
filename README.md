@@ -343,29 +343,34 @@ tests/cases/program_spec.bend:5:3 in double: FILLED (0.05s, 3 searches, 22 candi
 
 ## On BendHub
 
-Measured on 2026-12-07 with a random sample of 1,500 of the laws published
+Measured on 2026-12-08 with a random sample of 1,500 of the laws published
 on BendHub, each with its author's proof replaced by `?TODO` and the rest of
 its package as published, `--timeout 20`, bend2 at the released Base. 305 of
 them sit in files the released `bend` no longer checks; of the other 1,195:
 
 | | laws | filled |
 |---|---|---|
-| all | 1,195 | 660 (55.2%) |
+| all | 1,195 | 696 (58.2%) |
 | the author's proof is `{==}` | 275 | 267 |
-| the author's proof is one line | 553 | 447 (80.8%) |
-| two to eight lines | 468 | 166 (35.5%) |
-| nine lines or more | 166 | 47 (28.3%) |
+| the author's proof is one line | 561 | 451 (80.4%) |
+| two to eight lines | 468 | 185 (39.5%) |
+| nine lines or more | 166 | 60 (36.1%) |
 
-More than half of the fills take under a second (median 0.7 s, nine in ten
-under 6.6 s). 524 holes were not filled within the time, and 11 are in files
-that take bend2 itself longer than that to check. Of the fills, 274 are
-`{==}`, 216 need no search (rewriting, at the hole or under a `match`), and
-170 come from the search: an application of a lemma above the hole (often the
+More than half of the fills take under a second (median 0.55 s, nine in ten
+under 6.9 s). 477 holes were not filled within the time, 10 searches ended
+with nothing left to try, and 12 are in files that take bend2 itself longer
+than that to check. Of the fills, 274 are `{==}`, 249 need no search
+(rewriting and steps on the hypotheses, at the hole or under a `match`), and
+173 come from the search: an application of a lemma above the hole (often the
 author's own proof, to the letter) or a `match` with its cases searched.
 
-Rewriting is 96 of these: each law was run with and without it (`--no-simp`),
-one after the other on the same machine, and 564 are filled without, all of
-them also with, in the same time (median 0.72 s both ways).
+What each part adds was measured by running every law twice, one after the
+other on the same machine. Rewriting (2026-12-07, at the code of that day):
+564 filled without it (`--no-simp`), 660 with. The steps on the hypotheses,
+side goals, the goal's constructors and the counterexample check (this run,
+against the code before them): 657 filled before, 696 after; 40 laws
+gained, 18 of them without search, and one lost, which the code before
+filled in the last of its 20 seconds.
 
 ## On Canonical's own suite
 
