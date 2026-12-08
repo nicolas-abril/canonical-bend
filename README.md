@@ -76,6 +76,15 @@ interface: after a bend2 change that touches it, `tests/run.ts` says so.
 
     canonical-bend FILE.bend [options]
 
+fills the `?TODO`s of `FILE.bend` and of the local files it imports, writes
+the files back with their holes filled, and says how each hole was filled or
+why it was not. `canonical-bend` is the launcher at the root of the checkout;
+link it from a directory of your `PATH` to call it from anywhere.
+
+    --dry-run, -n      write nothing: show what would change, as a diff
+    --no-deps          only the holes of FILE.bend, not of the files it imports
+    --out PATH         write the filled FILE.bend to PATH and leave FILE.bend as
+                       it is (the files it imports are then not filled either)
     --hole NAME        only the holes of the def NAME, or the hole at line NAME
                        (or LINE:COL); may be repeated
     --timeout SECONDS  time for each hole (default 30)
@@ -89,8 +98,6 @@ interface: after a bend2 change that touches it, `tests/run.ts` says so.
                        bend2 refuses them one by one
     --no-simp          no rewriting of an equation's sides with the equations
                        at hand (premises, hypotheses, induction hypotheses)
-    --in-place         write the filled holes back to the files
-    --out PATH         write FILE.bend with its filled holes to PATH
     --json             the report as JSON
     --verbose          the searches and every candidate, on stderr
     --dump DIR         write every problem given to Canonical to DIR, as JSON
@@ -102,20 +109,44 @@ interface: after a bend2 change that touches it, `tests/run.ts` says so.
     --ai               Canonical's learned premise weighting (it comes in about
                        a second into a search; its effect was not measured here)
 
-Without `--in-place` or `--out` nothing is written: the report shows each
-hole's term. The exit status is 0 when every hole asked for was filled, 1
+A file is written after each of its holes is filled, so a run that is stopped
+keeps what it had found; a file that someone else changed in the meantime is
+left as it is. The exit status is 0 when every hole asked for was filled, 1
 when one was not, 2 on misuse.
 
-Each hole gets one of these statuses:
+For each hole the report gives its place, the term, and how it was found:
 
-- `filled`: a term was found and bend2 accepted the file with it;
-- `refused`: Canonical found terms but bend2 refused them all (the report
-  shows bend2's last message);
-- `not found`: no term within the time (if bend2 refused some of the terms
-  found along the way, the report says how many and shows the last message);
-- `unsupported`: the hole sits where bend2 infers a type and so has no goal,
-  or bend2 itself cannot evaluate the goal;
-- `error`: bend2 does not reach the hole (the file fails before it).
+- by **evaluation**: `{==}`, both sides compute to the same value;
+- by **matches and rewriting**, with no search;
+- by **search**.
+
+A hole that was not filled comes with its goal and the reason:
+
+- **the statement is false**: the def's statement, evaluated at small values
+  of its parameters, has an instance whose two sides are different values
+  (the report shows it: `add_one(0n) would prove {1n == 0n : Nat}`). This is
+  checked before any search, and a def found false is not used to fill the
+  holes after it. It only speaks for parameters of datatypes and equations
+  between values; a false statement about functions or machine words still
+  ends as *time ran out*;
+- **time ran out**: the search was still going at `--timeout`. A true
+  statement the search does not reach and a false one the check above cannot
+  refute both end here;
+- **nothing in the search space**: every term that can be built from the defs
+  in reach was tried;
+- **bend2 refused every term found** (with bend2's last message);
+- **no goal**: the hole sits where bend2 infers a type;
+- **goal not translated**: bend2 itself cannot evaluate the goal;
+- **bend2 stops before the hole**: the file fails before it (the error is
+  shown once).
+
+The run ends with a summary: how many holes were filled and how, the ones
+that were not, by reason, and the fills that call a def that still has a
+hole (such a def is used by its type, so the fill holds only once that def
+is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
+`goal`, `term`, `message`, `rests`, the counts), the files `written`, and with
+`--dry-run` the `diff`. `status` is one of `filled`, `refused`, `not found`,
+`unsupported`, `error`.
 
 ## How it works
 

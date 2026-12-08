@@ -1,8 +1,8 @@
 // The files under work: the entry file and the local files it imports,
 // copied to a scratch directory in the same layout (bend2 names a file's
 // namespace by its path from the entry's directory), where candidates are
-// spliced in and bend2 checks the entry in-process. The originals are only
-// written by --in-place.
+// spliced in and bend2 checks the entry in-process. The originals are
+// written by main.ts, with the holes that were filled.
 
 import * as fs from "node:fs";
 import * as os from "node:os";

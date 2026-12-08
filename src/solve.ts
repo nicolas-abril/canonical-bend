@@ -25,6 +25,7 @@ import { B, type Err } from "./bend.ts";
 import { engine_run, type EngineOptions } from "./engine.ts";
 import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
+import { refute } from "./refute.ts";
 import { simp_goal } from "./simp.ts";
 import { Unsupported } from "./translate.ts";
 import type { Checked, Workspace } from "./workspace.ts";
@@ -42,8 +43,21 @@ export type SolveOptions = Options & {
 
 export type Status = "filled" | "refused" | "not found" | "unsupported" | "error";
 
+// How a hole was filled: by {==} alone, by matches, {==} and rewriting with
+// no search, or by a search.
+export type How = "evaluation" | "rewriting" | "search";
+
+// Why a hole was not: its def's statement is false at an instance; the time
+// ran out with the search still going; every term in the search space was
+// tried; bend2 refused every term found; the hole has no goal; the goal is
+// outside what is translated; bend2 does not get to the hole.
+export type Reason = "false" | "timeout" | "exhausted" | "refused" | "no goal" | "unsupported" | "unreached";
+
 export type Report = {
   status: Status;
+  how: How | null;
+  reason: Reason | null;
+  goal: string | null;
   term: string | null;
   message: string | null;
   seconds: number;
@@ -496,13 +510,20 @@ export class Solver {
     const site: Site = { pre: text.slice(0, off), post: text.slice(off + TODO.length) };
     let term: string | null = null;
     let timed_out = false;
+    let cex: string | null = null;
     try {
       // First what costs no search: {==} and rewriting, at the hole and
       // under each match it can open, for a small part of the time. Only
       // where bend2 checks the file quickly: the hole's own checks say.
-      await this.state(site);
+      const st0 = await this.state(site);
       const per = (performance.now() - start) / 3000;
-      if (this.o.simp && per < 0.1) {
+      // A statement that is false at an instance has no proof: no search.
+      cex = st0.probe.ok ? refute(st0.probe.info) : null;
+      if (cex !== null && st0.probe.ok) {
+        // and no later hole is filled with it
+        this.o.avoid.add(st0.probe.info.def);
+        this.log("  " + cex);
+      } else if (this.o.simp && per < 0.1) {
         this.deadline = performance.now() + Math.min(1, this.o.timeout / 8) * 1000;
         try {
           term = await this.solve(site, 0, 0);
@@ -514,7 +535,7 @@ export class Solver {
           this.deadline = start + this.o.timeout * 1000;
         }
       }
-      for (let slice = Math.min(0.25, this.o.timeout); term === null; slice *= 4) {
+      for (let slice = Math.min(0.25, this.o.timeout); term === null && cex === null; slice *= 4) {
         term = await this.solve(site, 0, Math.min(slice, this.o.timeout));
         if ((await this.state(site)).dead || slice >= this.o.timeout) {
           break;
@@ -528,28 +549,45 @@ export class Solver {
     }
     const st = this.states.get(site.pre + "\u0000" + site.post);
     term = term ?? st?.solution ?? null;
-    const done = (status: Status, message: string | null): Report => ({
-      status, term, message,
+    let goal: string | null = null;
+    if (st !== undefined && st.probe.ok) {
+      const info = st.probe.info;
+      try {
+        goal = B.term_show(B.term_lower(info.goal, info.bnd.length), -1, info.bnd.slice(), info.file);
+      } catch (e) {
+        // a goal too deep to print
+        if (!(e instanceof RangeError)) {
+          throw e;
+        }
+      }
+    }
+    const done = (status: Status, reason: Reason | null, message: string | null): Report => ({
+      status, reason, goal, term, message,
+      how: term === null ? null : term === "{==}" ? "evaluation" : this.searches === 0 ? "rewriting" : "search",
       seconds: (performance.now() - start) / 1000,
       candidates: this.candidates, searches: this.searches, steps: this.steps,
     });
     if (term !== null) {
-      return done("filled", null);
+      return done("filled", null, null);
     }
     if (st === undefined) {
-      return done("not found", "bend2 did not get to the hole within " + String(this.o.timeout) + "s");
+      return done("not found", "timeout", "bend2 did not get to the hole within " + String(this.o.timeout) + "s");
     }
     if (!st.probe.ok) {
-      return done(st.probe.status, st.probe.why);
+      return done(st.probe.status, st.probe.status === "unsupported" ? "no goal" : "unreached", st.probe.why);
+    }
+    if (cex !== null) {
+      return done("not found", "false", cex);
     }
     // refused: bend2 took none of the terms found, not even for one case
     if (this.candidates > 0 && this.refusals === this.candidates) {
-      return done("refused", this.last_refusal);
+      return done("refused", "refused", this.last_refusal);
     }
     if (st.problem instanceof Unsupported && this.searches === 0) {
-      return done("unsupported", "the goal has " + st.problem.why);
+      return done("unsupported", "unsupported", "the goal has " + st.problem.why);
     }
-    return done("not found", (timed_out || !st.dead ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space")
+    const out = timed_out || !st.dead;
+    return done("not found", out ? "timeout" : "exhausted", (out ? "no term within " + String(this.o.timeout) + "s" : "no term exists in the search space")
       + (this.refusals === 0 ? "" : "; bend2 refused " + String(this.refusals) + " of the terms found, the last with:\n" + String(this.last_refusal)));
   }
 }

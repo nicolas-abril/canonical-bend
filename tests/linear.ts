@@ -31,7 +31,7 @@ function about_uses(refusal: string | null): boolean {
 }
 
 function run(file: string, count: number, timeout: number, extra: string[]): Verdict[] {
-  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), file, "--hole", "f", "--split-depth", "0", "--verbose",
+  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), file, "--dry-run", "--hole", "f", "--split-depth", "0", "--verbose",
     "--count", String(count), "--timeout", String(timeout), "--premise", "pick", "--premise", "both", "--premise", "Nat.add", ...extra], {
     cwd: ROOT, stdout: "pipe", stderr: "pipe",
   });

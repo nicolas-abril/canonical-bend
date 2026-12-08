@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
-// Runs canonical-bend --in-place on a copy of every file of tests/cases and
-// compares the status of each hole, in report order, with the one expected
-// here. A file whose holes were all filled must then have no ?TODO left and
-// check, whole, with bend2.
+// Runs canonical-bend on a copy of every file of tests/cases and compares
+// the status of each hole, in report order, with the one expected here. A
+// file whose holes were all filled must then have no ?TODO left and check,
+// whole, with bend2. Then what the command writes: everything by default,
+// nothing with --dry-run, the file alone with --no-deps and --out.
 //
 //   bun tests/run.ts [NAME...]
 
@@ -64,7 +65,7 @@ for (const [name, want, extra, most] of CASES) {
   }
   const file = path.join(dir, name + ".bend");
   const start = performance.now();
-  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), file, "--json", "--in-place", "--timeout", "20", ...extra], {
+  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), file, "--json", "--timeout", "20", ...extra], {
     cwd: ROOT, stdout: "pipe", stderr: "pipe",
   });
   const secs = ((performance.now() - start) / 1000).toFixed(1);
@@ -102,5 +103,47 @@ for (const [name, want, extra, most] of CASES) {
   }
 }
 fs.rmSync(dir, { recursive: true, force: true });
+
+// What is written. uses_dep has one hole and imports dep/lemmas, which has
+// one; false_goal has a statement that is false at 0n.
+function cli(name: string, args: string[], check: (dir: string, out: string, code: number | null) => string | null): void {
+  if (only.length > 0 && !only.includes(name)) {
+    return;
+  }
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "canonical-bend-test-"));
+  fs.cpSync(path.join(HERE, "cases"), d, { recursive: true });
+  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), ...args.map((x) => x.replace("DIR", d))], { cwd: d, stdout: "pipe", stderr: "pipe" });
+  const out = proc.stdout.toString();
+  const why = check(d, out, proc.exitCode);
+  process.stdout.write((why === null ? "ok    " : "FAIL  ") + name + "\n");
+  if (why !== null) {
+    failed += 1;
+    process.stdout.write("      " + why + "\n" + (out + proc.stderr.toString()).split("\n").map((l) => "      " + l).join("\n") + "\n");
+  }
+  fs.rmSync(d, { recursive: true, force: true });
+}
+const holes = (d: string, f: string): number => fs.readFileSync(path.join(d, f), "utf8").split("?TODO").length - 1;
+cli("cli_default", ["uses_dep.bend"], (d, out, code) =>
+  code !== 0 ? "exit " + String(code)
+    : holes(d, "uses_dep.bend") !== 0 || holes(d, "dep/lemmas.bend") !== 0 ? "a ?TODO is left"
+    : !out.includes("2 of 2 holes filled") || !out.includes("wrote dep/lemmas.bend, uses_dep.bend") ? "the summary" : null);
+cli("cli_dry_run", ["uses_dep.bend", "--dry-run"], (d, out, code) =>
+  code !== 0 ? "exit " + String(code)
+    : holes(d, "uses_dep.bend") !== 1 || holes(d, "dep/lemmas.bend") !== 1 ? "a file was written"
+    : !out.includes("--- uses_dep.bend\n+++ uses_dep.bend\n@@ -4,4 +4,") || !out.includes("-  ?TODO\n+  match n:") ? "the diff"
+    : !out.includes("dry run: nothing written") ? "the summary" : null);
+cli("cli_no_deps", ["uses_dep.bend", "--no-deps"], (d, out, code) =>
+  code !== 0 ? "exit " + String(code)
+    : holes(d, "uses_dep.bend") !== 0 || holes(d, "dep/lemmas.bend") !== 1 ? "the wrong files were written"
+    : !out.includes("1 of 1 hole filled") || !out.includes("1 ?TODO in the files it imports were left") ? "the summary" : null);
+cli("cli_out", ["uses_dep.bend", "--out", "DIR/filled.bend"], (d, out, code) =>
+  code !== 0 ? "exit " + String(code)
+    : holes(d, "uses_dep.bend") !== 1 || holes(d, "dep/lemmas.bend") !== 1 || holes(d, "filled.bend") !== 0 ? "the wrong files were written" : null);
+cli("cli_false", ["false_goal.bend", "--json"], (d, out, code) => {
+  const h = JSON.parse(out).holes[0];
+  return code !== 1 ? "exit " + String(code)
+    : h.reason !== "false" || !String(h.message).includes("add_one(0n) would prove {1n == 0n : Nat}") ? "the reason: " + String(h.reason)
+    : h.seconds > 2 ? "a search was run" : null;
+});
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");
 process.exit(failed === 0 ? 0 : 1);

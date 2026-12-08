@@ -132,6 +132,9 @@ export function premise_defs(info: HoleInfo, opts: Options): Name[] {
     }
   }
   out.delete(info.def);
+  for (const k of opts.avoid) {
+    out.delete(k);
+  }
   return [...out].filter((k) => {
     const t = book.tlds[k];
     return t.$ === "Def" && t.u !== true && t.x === 0 && (t.v !== null || t.b === true);

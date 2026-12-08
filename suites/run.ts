@@ -69,7 +69,7 @@ const root = path.dirname(import.meta.dir);
 const todo = problems(fs.readFileSync(file, "utf8")).filter((p) => only.length === 0 || only.includes(p.name));
 const results: Result[] = [];
 for (const p of todo) {
-  const args = [path.join(root, "src/main.ts"), file, "--hole", p.name, "--timeout", String(timeout), "--json"];
+  const args = [path.join(root, "src/main.ts"), file, "--hole", p.name, "--timeout", String(timeout), "--json", "--dry-run"];
   if (!all) {
     args.push("--only-premises");
   }

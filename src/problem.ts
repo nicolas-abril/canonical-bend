@@ -15,6 +15,7 @@ export type Options = {
   premises: string[];       // --premise
   only_premises: boolean;   // --only-premises
   linear: boolean;          // the engine counts uses (not with --no-linear)
+  avoid: Set<string>;       // defs never used: their statements were found false
 };
 
 // A recursive call of the hole's def that bend2's descent accepts: the
@@ -183,6 +184,9 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
     }
   }
   premises.delete(info.def);
+  for (const k of opts.avoid) {
+    premises.delete(k);
+  }
   for (const k of premises) {
     const t = book.tlds[k];
     if (t.$ === "Def" && t.u !== true && (t.x === 0 || tr.mentioned.has(k)) && (t.v !== null || t.b === true)) {
