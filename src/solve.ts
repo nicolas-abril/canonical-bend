@@ -26,7 +26,7 @@ import { engine_run, type EngineOptions } from "./engine.ts";
 import { forward_steps, type Forward } from "./forward.ts";
 import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
-import { refute } from "./refute.ts";
+import { refute, refute_goal } from "./refute.ts";
 import { simp_goal } from "./simp.ts";
 import { Unsupported } from "./translate.ts";
 import type { Checked, Workspace } from "./workspace.ts";
@@ -85,6 +85,7 @@ type State = {
   solution: string | null;
   dead: boolean;
   refl: boolean;         // {==} was offered
+  cex: boolean;          // the goal was evaluated at small values of the context
   // the goal rewritten, as a proof around one hole (null: nothing to rewrite)
   simp: { skel: string; hole: number; ok: boolean | null; spent: number[] } | null | undefined;
   // the steps on the hypotheses that can be taken here: the first one bend2
@@ -93,6 +94,8 @@ type State = {
   exhausted: boolean;
   tried: number;
   refused: Set<string>;
+  // candidates with side goals that are not proved yet, nor known to fail
+  pending: Set<string>;
   splits: Split[] | null;
 };
 
@@ -153,6 +156,8 @@ export class Solver {
   private readonly forwarded = new Map<string, Set<string>>();
   // and the hypotheses those steps consumed
   private readonly spent = new Map<string, Set<string>>();
+  // the holes that are side goals of a candidate: they leave none themselves
+  private readonly inner = new Set<string>();
 
   constructor(private readonly ws: Workspace, private readonly file: string, private readonly o: SolveOptions) {}
 
@@ -242,7 +247,7 @@ export class Solver {
       const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, refl: false, simp: undefined, forward: undefined, exhausted: false, tried: 0, refused: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -257,7 +262,7 @@ export class Solver {
             && e.def === info.def && e.spn !== undefined && e.spn.beg === mark.err?.spn?.beg;
         }
         try {
-          st.problem = problem_build(info, this.o, st.live, this.gone(key, info));
+          st.problem = problem_build(info, this.o, st.live, this.gone(key, info), !this.inner.has(key));
         } catch (e) {
           // what is left to refuse: a goal bend2 itself cannot evaluate
           if (e instanceof Unsupported) {
@@ -296,8 +301,13 @@ export class Solver {
     this.searches += 1;
     let checked = 0;
     let skips = 0;
+    // the side goals of this search's candidates share twice its time, an
+    // eighth of it each (the next round, four times longer, comes back to
+    // the ones still open)
+    let aside = 2 * slice;
+    const key = site.pre + "\u0000" + site.post;
     const r = await engine_run(problem.decl, {
-      ...this.o.engine, timeout: Math.min(slice, this.remaining()), count: this.o.count + st.refused.size + st.skips,
+      ...this.o.engine, timeout: Math.min(slice, this.remaining()), count: this.o.count + st.refused.size + st.pending.size + st.skips,
     }, async (term) => {
       const text = solution_show(problem, info, st.taken, term, stmt);
       if (text === null) {
@@ -306,6 +316,57 @@ export class Solver {
       }
       if (st.refused.has(text)) {
         return false;
+      }
+      if (text.includes(TODO)) {
+        // a lemma used, its equations left to prove: each is a hole, filled
+        // in order (the ones before it filled) by all but a search that
+        // leaves side goals of its own
+        if (aside <= 0) {
+          skips += 1;
+          return false;
+        }
+        if (!st.pending.has(text)) {
+          this.log("    candidate: " + text);
+          if (!(await this.accept(site, st, text))) {
+            st.refused.add(text);
+            return false;
+          }
+          st.pending.add(text);
+        }
+        const t0 = performance.now();
+        let full = text;
+        let dead = false;
+        for (let off = full.indexOf(TODO); off >= 0 && !dead; off = full.indexOf(TODO)) {
+          const cs: Site = { pre: site.pre + full.slice(0, off), post: full.slice(off + TODO.length) + site.post };
+          const ck = cs.pre + "\u0000" + cs.post;
+          this.inner.add(ck);
+          this.inherit(key, cs);
+          const sub = await this.solve(cs, this.o.split_depth, Math.min(aside, slice / 8), true);
+          if (sub === null) {
+            dead = (await this.state(cs)).dead;
+            break;
+          }
+          full = full.slice(0, off) + sub + full.slice(off + TODO.length);
+        }
+        aside -= (performance.now() - t0) / 1000;
+        if (full.includes(TODO)) {
+          if (dead) {
+            st.pending.delete(text);
+            st.refused.add(text);
+          }
+          return this.remaining() <= 0;
+        }
+        this.candidates += 1;
+        checked += 1;
+        this.log("    candidate, its side goals proved: " + full);
+        if (await this.accept(site, st, full)) {
+          st.solution = full;
+          return true;
+        }
+        st.pending.delete(text);
+        st.refused.add(text);
+        this.refusals += 1;
+        return checked >= this.o.count || this.remaining() <= 0;
       }
       this.candidates += 1;
       checked += 1;
@@ -323,7 +384,7 @@ export class Solver {
     st.tried = slice;
     st.skips = Math.max(st.skips, skips);
     this.log("  search (" + slice.toFixed(2) + "s): " + r.done + (r.error === undefined ? "" : ": " + r.error) + ", " + String(r.found) + " terms, " + String(r.steps) + " steps");
-    if (st.solution === null && (r.done === "exhausted" || r.done === "error")) {
+    if (st.solution === null && (r.done === "exhausted" || r.done === "error") && (st.pending.size === 0 || r.done === "error")) {
       // nothing more will come of this search, however long it runs
       st.exhausted = true;
       if (r.done === "error") {
@@ -436,6 +497,16 @@ export class Solver {
         goal = B.expr_show(info.book, info.goal, info.bnd.slice(), info.file);
       } catch {}
       this.log("hole in " + B.name_show(info.file, info.def) + " (depth " + String(depth) + "): " + goal);
+    }
+    // A goal that is false at values of the hole's variables has no proof.
+    // (The statement itself, the hole a def opens with, is fill's to judge.)
+    if (!st.cex) {
+      st.cex = true;
+      if ((depth > 0 || sub) && refute_goal(info)) {
+        this.log("  false at an instance: nothing fills it");
+        st.dead = true;
+        return null;
+      }
     }
     // (a flag is set once its attempt is over: time may run out inside one,
     // and the first round's time is short)

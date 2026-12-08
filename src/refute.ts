@@ -11,7 +11,7 @@
 // parameter of any other type (a function, a word, a type) has no values
 // here, so nothing is said.
 
-import { B, type Book, type HTerm } from "./bend.ts";
+import { B, type Book, type HTerm, type LTerm } from "./bend.ts";
 import type { HoleInfo } from "./holes.ts";
 
 const DEPTH = 3;        // constructors deep: a Nat up to 2n, a list up to two elements
@@ -123,6 +123,148 @@ export function refute(info: HoleInfo): string | null {
     // a term bend2 cannot evaluate or print
     if (e instanceof RangeError || (typeof e === "object" && e !== null && (e as { $?: string }).$ === "Err")) {
       return null;
+    }
+    throw e;
+  }
+}
+
+// The same for a hole inside a def, whose goal speaks of the variables in
+// scope there (after a match, a step on a hypothesis, a lemma's use that
+// leaves an equation to prove): whether the goal is false at values of
+// them that their types admit. Then nothing fills the hole, and no search
+// is run for it. Every variable the goal depends on, however far, must be
+// of a datatype, an equation or the denial of one; a hypothesis that is any
+// other function has no values here, so with one in scope nothing is said.
+export function refute_goal(info: HoleInfo, millis: number = 30): boolean {
+  const book = info.book;
+  const n = info.bnd.length;
+  const end = performance.now() + millis;
+  let tried = 0;
+  let over = false;
+  const free = (t: unknown, out: Set<number>): void => {
+    if (typeof t !== "object" || t === null) {
+      return;
+    }
+    const o = t as Record<string, unknown>;
+    if (o.$ === "Var" && typeof o.i === "number") {
+      if (o.i >= 0 && o.i < n) {
+        out.add(o.i);
+      }
+      return;
+    }
+    for (const k of Object.keys(o)) {
+      if (k !== "s") {
+        free(o[k], out);
+      }
+    }
+  };
+  const subst = (t: unknown, env: Map<number, LTerm>): unknown => {
+    if (Array.isArray(t)) {
+      return t.map((x) => subst(x, env));
+    }
+    if (typeof t !== "object" || t === null) {
+      return t;
+    }
+    const o = t as Record<string, unknown>;
+    if (o.$ === "Var" && typeof o.i === "number") {
+      return env.get(o.i) ?? o;
+    }
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(o)) {
+      out[k] = k === "s" ? o[k] : subst(o[k], env);
+    }
+    return out;
+  };
+  const at = (t: LTerm, env: Map<number, LTerm>): HTerm => B.term_higher(subst(t, env) as LTerm);
+  try {
+    const goal = B.term_lower(info.goal, n);
+    const vars = info.vars.map(([i, a]) => {
+      const T = B.term_lower(a.T, n);
+      const names = new Set<number>();
+      free(T, names);
+      const W = B.term_force(B.term_wnf(book, a.T));
+      return { i, T, names, plain: W.$ === "ADT" && W.x.length === 0 && names.size === 0 };
+    });
+    // the variables an instance must give values to: the goal's, every
+    // hypothesis that is more than a plain datatype, and what they speak of
+    const need = new Set<number>();
+    free(goal, need);
+    for (const v of vars) {
+      if (!v.plain) {
+        need.add(v.i);
+      }
+    }
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const v of vars) {
+        if (need.has(v.i) || [...v.names].some((i) => need.has(i))) {
+          for (const i of [v.i, ...v.names]) {
+            grew = grew || !need.has(i);
+            need.add(i);
+          }
+        }
+      }
+    }
+    for (const v of vars) {
+      // the others only have to have a value
+      if (!need.has(v.i) && values(book, B.term_higher(v.T), 2).length === 0) {
+        return false;
+      }
+    }
+    const order = vars.filter((v) => need.has(v.i));
+    if (order.length !== need.size) {
+      return false;
+    }
+    const go = (j: number, env: Map<number, LTerm>): boolean => {
+      if (j === order.length) {
+        tried += 1;
+        const G = B.term_force(B.term_wnf(book, at(goal, env)));
+        if (G.$ === "ADT") {
+          return B.book_adt(book, G, B.ctx_nil()).c.length === 0;
+        }
+        if (G.$ !== "Eql") {
+          return false;
+        }
+        const t0 = performance.now();
+        const l = B.term_snf(book, G.a);
+        const r = B.term_snf(book, G.b);
+        over = over || performance.now() - t0 > millis / 4;
+        return value(l) && value(r) && !B.term_compare("EQ", book, l, r, 0);
+      }
+      const T = at(order[j].T, env);
+      const W = B.term_force(B.term_wnf(book, T));
+      if (W.$ === "All") {
+        // the denial of an equation, {a == b} -> Empty: it holds where the
+        // two sides are different values, and its proof is never looked at
+        const A = B.term_force(B.term_wnf(book, W.A));
+        const R = B.term_force(B.term_wnf(book, W.B(B.Rfl())));
+        if (A.$ === "Eql" && R.$ === "ADT" && B.book_adt(book, R, B.ctx_nil()).c.length === 0) {
+          const l = B.term_snf(book, A.a);
+          const r = B.term_snf(book, A.b);
+          return value(l) && value(r) && !B.term_compare("EQ", book, l, r, 0)
+            && go(j + 1, new Map(env).set(order[j].i, B.term_lower(B.Rfl(), 0)));
+        }
+      }
+      if (W.$ !== "ADT" && W.$ !== "Eql") {
+        // a hypothesis with no values to enumerate: nothing is claimed
+        over = true;
+        return false;
+      }
+      for (const v of values(book, T, DEPTH)) {
+        if (over || tried >= MOST || performance.now() > end) {
+          over = true;
+          return false;
+        }
+        if (go(j + 1, new Map(env).set(order[j].i, B.term_lower(v, 0)))) {
+          return true;
+        }
+      }
+      return false;
+    };
+    return go(0, new Map());
+  } catch (e) {
+    if (e instanceof RangeError || (typeof e === "object" && e !== null && (e as { $?: string }).$ === "Err")) {
+      return false;
     }
     throw e;
   }

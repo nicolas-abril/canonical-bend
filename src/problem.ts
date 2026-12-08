@@ -8,7 +8,7 @@
 
 import { B, type HTerm, type LTerm, type Name } from "./bend.ts";
 import { mentions } from "./forward.ts";
-import { sub_vars, visible, type HoleInfo } from "./holes.ts";
+import { TODO, sub_vars, visible, type HoleInfo } from "./holes.ts";
 import * as IR from "./ir.ts";
 import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, quantity, scope_nil, type Scope } from "./translate.ts";
 
@@ -17,6 +17,7 @@ export type Options = {
   only_premises: boolean;   // --only-premises
   linear: boolean;          // the engine counts uses (not with --no-linear)
   avoid: Set<string>;       // defs never used: their statements were found false
+  side: boolean;            // a lemma's equation arguments may be left as holes
 };
 
 // A recursive call of the hole's def that bend2's descent accepts: the
@@ -30,11 +31,53 @@ export type Problem = {
   locals: Map<string, number>;   // a local's IR name to its context index
   ihs: Map<string, IH>;
   gctrs: Map<string, Name>;   // the goal's constructors at the goal's type, by their names in the problem
+  sides: Map<string, string>;    // a symbol whose equation arguments are side goals, to the symbol it stands for
   binders: string[];             // the IR names of the goal's own binders
   notes: string[];
 };
 
 const EQUALS = ["Equal.sym", "Equal.trans", "Equal.cong"];
+
+// Side goals. A lemma with an equation among its hypotheses is also given
+// with that hypothesis as a goal of its own: the search then proposes the
+// lemma's use alone, and the equation is a hole the solver fills after it
+// (by {==}, by rewriting, by a search of its own). Its proof written out is
+// larger than the use of the lemma, and the search goes by size.
+const SIDE = "%Side";     // the type of an equation left for later
+const QED = "%qed";       // its one value, printed as a hole
+
+function names(e: IR.IRExpr, name: string): boolean {
+  return e.spine.head === name || e.spine.args.some((a) => names(a, name)) || e.params.some((q) => q.typ !== null && names(q.typ, name));
+}
+
+// The declaration with its equation hypotheses as side goals, or null when
+// it has none (one that a later type speaks of stays as it is).
+function side_variant(d: IR.IRDecl): IR.IRDecl | null {
+  const typ = d.typ;
+  if (typ === null) {
+    return null;
+  }
+  let any = false;
+  const params = typ.params.map((q, j) => {
+    const T = q.typ;
+    if (T === null || T.params.length > 0 || T.spine.head !== EQ || q.usage?.quantity === 0
+      || names(IR.expr(typ.spine), q.name) || typ.params.slice(j + 1).some((r) => r.typ !== null && names(r.typ, q.name))) {
+      return q;
+    }
+    any = true;
+    return { ...q, typ: IR.expr(IR.spine(SIDE, T.spine.args)) };
+  });
+  return any ? { name: "%s:" + d.name, typ: { ...typ, params }, equations: [] } : null;
+}
+
+function side_specials(linear: boolean): IR.IRDecl[] {
+  const dead = (d: IR.IRDecl) => linear ? IR.used(d, 0) : d;
+  const ps = () => [dead(IR.decl("T", IR.atom(TYPE))), dead(IR.decl("a", IR.atom("T"))), dead(IR.decl("b", IR.atom("T")))];
+  return [
+    IR.decl(SIDE, IR.expr(IR.spine(TYPE), ps())),
+    IR.decl(QED, IR.expr(IR.spine(SIDE, [IR.atom("T"), IR.atom("a"), IR.atom("b")]), ps())),
+  ];
+}
 
 function premise_key(info: HoleInfo, name: string): Name | null {
   if (info.book.tlds[name]?.$ === "Def") {
@@ -77,7 +120,8 @@ function consumed(info: HoleInfo, t: HTerm, out: number[]): void {
 // Throws Unsupported when the goal is outside the fragment. `live`: bend2
 // counts uses at the hole (a hole in an erased position is free of that).
 // `spent`: the linear variables the term around the hole already consumes.
-export function problem_build(info: HoleInfo, opts: Options, live: boolean, spent?: Set<number>): Problem {
+// `side`: side goals may be left (not in a side goal itself).
+export function problem_build(info: HoleInfo, opts: Options, live: boolean, spent?: Set<number>, side: boolean = true): Problem {
   const book = info.book;
   const tr = new Translator(book);
   tr.linear = opts.linear && live;
@@ -226,9 +270,33 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
     }
   }
 
-  const lets = tr.lets();
+  let lets = tr.lets();
+  const sides = new Map<string, string>();
+  if (opts.side && side) {
+    const more: IR.IRDecl[] = [];
+    for (const g of tr.globals.values()) {
+      const v = g.kind === "def" && g.typed && !EQUALS.includes(g.key) ? side_variant(g.decl) : null;
+      if (v !== null) {
+        more.push(v);
+        sides.set(v.name, g.name);
+      }
+    }
+    // a hypothesis or an induction hypothesis with an equation to prove: a
+    // use of its variant is a use of it
+    for (const d of params.slice()) {
+      const v = side_variant(d);
+      if (v !== null) {
+        const uses = (d.usage?.uses ?? []).concat(ihs.has(d.name) ? [] : [d.name]);
+        params.push(tr.linear ? IR.used(v, ihs.has(d.name) ? d.usage?.quantity ?? 2 : 2, uses) : v);
+        sides.set(v.name, d.name);
+      }
+    }
+    if (sides.size > 0) {
+      lets = lets.concat(side_specials(tr.linear), more);
+    }
+  }
   const decl = IR.decl("goal", { params: params.concat(goal.params), lets, spine: goal.spine });
-  return { decl, tr, locals, ihs, gctrs, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
+  return { decl, tr, locals, ihs, gctrs, sides, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
 }
 
 // Printing
@@ -266,6 +334,9 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
     return name;
   };
 
+  // the side goals left in the term
+  let left = 0;
+
   const lam = (e: IR.IRExpr, env: Map<string, Bound>, bnd: Name[]): LTerm => {
     if (e.params.length === 0) {
       return go(e.spine, env, bnd);
@@ -287,6 +358,14 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
   const go = (s: IR.IRSpine, env: Map<string, Bound>, bnd: Name[]): LTerm => {
     const arg = (j: number): LTerm => lam(s.args[j], env, bnd);
     const args = (): LTerm[] => s.args.map((_, j) => arg(j));
+    const whole = p.sides.get(s.head);
+    if (whole !== undefined) {
+      return go(IR.spine(whole, s.args), env, bnd);
+    }
+    if (s.head === QED) {
+      left += 1;
+      return lt({ $: "Hol", k: TODO.slice(1) });
+    }
     const b = env.get(s.head);
     if (b !== undefined) {
       return app(lt({ $: "Var", k: b.k, i: b.i }), args());
@@ -361,8 +440,14 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
     const top = lam(IR.expr(term, p.binders.map((k) => IR.decl(k))), env, info.bnd.slice());
     const text = B.term_show(top, stmt ? -1 : 2, info.bnd.slice(), info.file);
     // a name the source cannot write (an unnamed local, a template's
-    // instance), or a hole, outside the literals
-    const bare = text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)+'/g, '""');
+    // instance), or a hole that is not a side goal, outside the literals
+    let bare = text.replace(/"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)+'/g, '""');
+    if (left > 0) {
+      if (bare.split(TODO).length - 1 !== left) {
+        return null;
+      }
+      bare = bare.split(TODO).join("");
+    }
     return /[\^?]|\w~|~\d/.test(bare) ? null : text;
   } catch (e) {
     if (e instanceof Unsupported) {

@@ -72,7 +72,7 @@ function args_parse(argv: string[]): Args {
   const a: Args = {
     file: "", holes: [], dry: false, deps: true, out: null, json: false, bend2: undefined, engine: undefined,
     solve: {
-      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
+      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
     },
   };
@@ -105,6 +105,7 @@ function args_parse(argv: string[]): Args {
       case "--no-linear": a.solve.linear = false; break;
       case "--no-simp": a.solve.simp = false; break;
       case "--no-forward": a.solve.forward = false; break;
+      case "--no-side-goals": a.solve.side = false; break;
       case "-n": case "--dry-run": a.dry = true; break;
       case "--no-deps": a.deps = false; break;
       // what --in-place asked for is what is done without it
