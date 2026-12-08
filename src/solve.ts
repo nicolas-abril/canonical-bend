@@ -55,7 +55,7 @@ export type How = "evaluation" | "rewriting" | "search";
 // tried; bend2 refused every term found; the hole has no goal; the goal is
 // outside what is translated; bend2 does not get to the hole.
 // bend2 checks the file in fewer seconds than this: a hole more costs little
-const QUICK = 0.01;
+const QUICK = 0.02;
 
 // a problem of more bytes (as JSON) than this is not searched twice at once
 const LARGE = 4 << 20;
@@ -185,6 +185,9 @@ export class Solver {
   private quick = false;
   // above zero under a step whose hole waits with its matches (see solve)
   private hold = 0;
+  // the variables in scope where the outermost of those steps was taken:
+  // the others are the fields the steps opened
+  private opened = new Set<string>();
   // no step that leaves a hole is taken: the first part of the first pass
   private bare = false;
   // bend2's book at the first hole visited, for every hole of its def
@@ -790,10 +793,13 @@ export class Solver {
       // match on a variable that was there before is found here first.
       // (The hole a chain of steps starts at holds them back; it comes back
       // to the chain below, once its own matches are tried.)
-      // Where a check is a few milliseconds nothing waits: the step first,
-      // and all that is under it.
-      const held = !led && !this.quick;
+      // What does not wait: a match on one of the fields the steps opened,
+      // which is often what the step was for.
+      const held = !led;
       if (held) {
+        if (this.hold === 0) {
+          this.opened = new Set(info.bnd);
+        }
         this.hold += 1;
       }
       let s: string | null;
@@ -854,7 +860,8 @@ export class Solver {
     }
     // (a hole between two steps leaves its matches to the hole at the end
     // of them, where the fields the steps opened are all in scope)
-    for (const sp of (led && stands) || this.hold > 0 ? [] : st.splits) {
+    const mine = led && stands ? [] : this.hold > 0 ? st.splits.filter((sp) => sp.vars.length === 1 && !this.opened.has(info.bnd[sp.vars[0]])) : st.splits;
+    for (const sp of mine) {
       if (sp.ok === null) {
         sp.ok = await this.accept(site, st, sp.skel);
         this.log("  " + (sp.what ?? "match on " + sp.vars.map((i) => info.bnd[i]).join(", ")) + (sp.ok ? "" : ": bend2 refuses it"));
@@ -893,7 +900,7 @@ export class Solver {
       }
     }
     // the step that stands again, its matches no longer held back
-    if (stood !== null && !led && !this.quick && this.hold === 0) {
+    if (stood !== null && !led && this.hold === 0) {
       const s = await this.solve(stood.cs, depth, slice, sub || st.splits.length > 0);
       if (s !== null) {
         const text = stood.text.slice(0, stood.hole) + s + stood.text.slice(stood.hole + TODO.length);
@@ -955,11 +962,10 @@ export class Solver {
         // hypotheses are taken from the first round on: see solve)
         this.quick = per < QUICK;
         this.log("  bend2 checks the file in " + (per * 1000).toFixed(0) + " ms");
-        // Twice where a check is not that cheap: first with no step that
-        // leaves a hole (matches, {==} and rewriting alone, where most
-        // proofs by induction end, and every step is a hole more under
-        // every case), then with the steps.
-        for (const bare of this.quick ? [false] : [true, false]) {
+        // Twice: first with no step that leaves a hole (matches, {==} and
+        // rewriting alone, where most proofs by induction end, and every
+        // step is a hole more under every case), then with the steps.
+        for (const bare of [true, false]) {
           if (term !== null || (!bare && !this.o.forward)) {
             break;
           }

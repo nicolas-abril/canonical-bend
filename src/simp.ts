@@ -39,9 +39,12 @@ const MAX_STEPS = 64;       // rewrites of one side
 const MAX_RULES = 400;
 const MAX_NODES = 40000;    // nodes normalized for one hole
 const MAX_SIZE = 6000;      // a term's key, in characters
-const MAX_DEPTH = 400;      // a normal form, in nested constructors
+const MAX_DEPTH = 2000;     // a normal form, in nested constructors
 
 class Over {}
+// one term is too deep to normalize: a lemma that has it is left out, the
+// rest of the rewriting goes on
+class Deep extends Over {}
 
 type Eq = { a: HTerm; b: HTerm; T: HTerm };
 
@@ -215,8 +218,11 @@ class Rewriter {
   // 2^32 by Nat.pow, is a chain whose every link holds the rest of the
   // computation, and memory goes long before the fuel does)
   nf(t: HTerm, depth: number = 0): HTerm {
-    if (--this.fuel < 0 || depth > MAX_DEPTH) {
+    if (--this.fuel < 0) {
       throw new Over();
+    }
+    if (depth > MAX_DEPTH) {
+      throw new Deep();
     }
     const tm = B.term_force(B.term_wnf(this.book, t));
     switch (tm.$) {
@@ -373,10 +379,10 @@ class Rewriter {
       const perm = this.variant(pat, rhs, new Map()) ? { left: [...seen], right: [...right] } : null;
       this.add({ name, head, pat, n, inst, proof, perm, live: doms.map((x) => x[0].$ !== "None"), fixed });
     } catch (e) {
-      if (e instanceof Over) {
+      if (e instanceof Over && !(e instanceof Deep)) {
         throw e;
       }
-      // a type bend2 does not evaluate here: no rule
+      // a type bend2 does not evaluate here, or a side too deep: no rule
     }
   }
 

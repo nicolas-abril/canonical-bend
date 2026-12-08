@@ -88,6 +88,38 @@ export function norm(book: Book, t: HTerm, left: { n: number } = { n: NODES }): 
   return B.Ctr(w.k, xs);
 }
 
+// A number too large to count in successors, written out or behind a def
+// with no parameters (2^32 as `W.two32`): arithmetic on it at an instance
+// is one call of bend2's evaluator, which has no bound and does not come
+// back. A statement that names one is not evaluated.
+const BIG = 1 << 16;
+
+function huge(book: Book, t: unknown, seen: Set<string> = new Set()): boolean {
+  if (Array.isArray(t)) {
+    return t.some((x) => huge(book, x, seen));
+  }
+  if (typeof t !== "object" || t === null) {
+    return false;
+  }
+  const o = t as Record<string, unknown>;
+  if (o.$ === "Lit") {
+    return o.k === "Nat" && typeof o.v === "number" && o.v > BIG;
+  }
+  if (o.$ === "Ref" && typeof o.k === "string") {
+    if (seen.has(o.k)) {
+      return false;
+    }
+    seen.add(o.k);
+    const d = book.tlds[o.k];
+    if (d === undefined || d.$ !== "Def" || d.v === null || B.tele_open(book, d.T) !== null) {
+      return false;
+    }
+    // a constant: its value, a few hundred constructors of it
+    return norm(book, B.Ref(o.k), { n: 256 }) === null;
+  }
+  return Object.keys(o).some((k) => k !== "s" && huge(book, o[k], seen));
+}
+
 // a closed term made of constructors and literals alone (no floats: a NaN
 // is not equal to itself)
 function value(t0: HTerm | null): t0 is HTerm {
@@ -146,6 +178,9 @@ export function refute(info: HoleInfo): string | null {
     return null;
   };
   try {
+    if (huge(book, B.term_lower(def.T, 0))) {
+      return null;
+    }
     return go(def.T, []);
   } catch (e) {
     // a term bend2 cannot evaluate or print
@@ -206,6 +241,10 @@ export function refute_goal(info: HoleInfo, millis: number = 30): boolean {
   const at = (t: LTerm, env: Map<number, LTerm>): HTerm => B.term_higher(subst(t, env) as LTerm);
   try {
     const goal = B.term_lower(info.goal, n);
+    const seen = new Set<string>();
+    if (huge(book, goal, seen)) {
+      return false;
+    }
     const vars = info.vars.map(([i, a]) => {
       const T = B.term_lower(a.T, n);
       const names = new Set<number>();
@@ -240,7 +279,7 @@ export function refute_goal(info: HoleInfo, millis: number = 30): boolean {
       }
     }
     const order = vars.filter((v) => need.has(v.i));
-    if (order.length !== need.size) {
+    if (order.length !== need.size || order.some((v) => huge(book, v.T, seen))) {
       return false;
     }
     const go = (j: number, env: Map<number, LTerm>): boolean => {
