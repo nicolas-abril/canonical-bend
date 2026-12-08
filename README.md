@@ -277,18 +277,18 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
    a def is first evaluated at small values of the variables in scope, as
    the def's statement is before anything: false at an instance its
    hypotheses admit, it has no proof, and neither the case nor the candidate
-   that led to it is searched. A first round runs no search at all: `{==}`,
-   rewriting and the steps on the hypotheses, at the hole and under each
-   match, for at most a second, which is where most proofs by induction end.
-   Then the strategies share the hole's time by rounds of growing slices
-   (0.25 s, 1 s, 4 s, ...), so a quick proof by induction is not starved by
-   a direct search that never ends. In each round a hole's own search comes
-   before its steps. Where bend2 takes 10 ms or more over the file, every
-   hole visited costs checks, and they are what the time goes to; so there
-   the order is the careful one: the first round without search runs once
-   with no step that leaves a hole and then with them, in the next round
-   those steps still wait, and the matches under a step are tried after the
-   hole's own matches.
+   that led to it is searched. A first round runs no search at all: `{==}` and
+   rewriting, at the hole and under each match, for at most a second, which
+   is where most proofs by induction end; then the same with the steps on
+   the hypotheses. Then the strategies share the hole's time by rounds of
+   growing slices (0.25 s, 1 s, 4 s, ...), so a quick proof by induction is
+   not starved by a direct search that never ends. Every hole visited costs
+   checks and a search, so what was there to try before a step comes
+   first: a hole's own search before its steps, and its own matches before
+   the matches under a step (but for a match on a field the step opened,
+   which is often what the step was for). Where bend2 takes 20 ms or more
+   over the file, the steps that leave a hole also wait for the second
+   round.
 9. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
    checks the whole file. A term is kept when the file checks, or when bend2
    only stops at a comparison that a hole still open blocks. That is also how
