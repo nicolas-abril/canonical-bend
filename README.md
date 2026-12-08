@@ -547,12 +547,31 @@ where a plan is harder to find.
 
 **Whose work it is.** 379 of the 393 proofs are whole terms as the model
 wrote them, with bend2's refusals sent back to it when there were any. In 14
-it left steps as holes and the search filled them. So on these laws the
-search adds little to the model, and the two do different work: the search
-fills 696 laws alone, most in under a second, with nothing sent anywhere and
-nothing to pay, and the model takes the ones that need a plan. Of the 42 not
-filled, 36 end with a partial proof bend2 accepts, its open steps left as
-`?TODO` (what `--partial` writes).
+it left steps as holes and the search filled them. Of the 42 not filled, 36
+end with a partial proof bend2 accepts, its open steps left as `?TODO` (what
+`--partial` writes).
+
+**The model alone.** To see what the search adds, the 696 laws the search
+fills were given to the same model with no search at all (2026-12-09,
+`--refine-alone`: the hole goes to the model as it is, its term has to be
+whole, three answers at most, once). It filled 684 of them (98.3%), 652 from
+its first answer, for $7.51. With the 379 proofs it wrote whole on the other
+435, that makes the model alone:
+
+| | filled, of 1,195 | paid for the model |
+|---|---|---|
+| the search | 696 (58.2%) | nothing |
+| `claude-haiku-5-5` alone | 1,063 (89.0%) | $22.35 |
+| the search, then `claude-haiku-5-5` | 1,089 (91.1%) | $14.84 |
+
+So the model alone does nearly all of it, and the search before it is worth
+26 laws and a third of the bill: the 12 of its own 696 that the model misses
+(9 it found by search, 3 by rewriting), the 14 where it closed the holes of
+the model's term, and $7.51 not spent. For 58% of the holes nothing is sent
+anywhere, and the answer comes in half a second at the median, against 7 s
+for the model's. The 1,063 is a floor by a few: on the 435 the model was
+told it could leave holes, and the 14 proofs where it did are not counted
+for it, though it might have written some of them whole.
 
 **Read it for what it is.**
 
