@@ -109,13 +109,16 @@ fs.rmSync(dir, { recursive: true, force: true });
 // What is written. uses_dep has one hole and imports dep/lemmas, which has
 // one; false_goal has a statement that is false at 0n.
 async function cli(name: string, args: string[], check: (dir: string, out: string, code: number | null) => string | null | Promise<string | null>,
-  env: Record<string, string> = {}): Promise<void> {
+  env: Record<string, string> = {}, prep: (dir: string) => void = () => {}, piped: boolean = false): Promise<void> {
   if (only.length > 0 && !only.includes(name)) {
     return;
   }
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "canonical-bend-test-"));
   fs.cpSync(path.join(HERE, "cases"), d, { recursive: true });
-  const proc = Bun.spawnSync(["bun", path.join(ROOT, "src", "main.ts"), ...args.map((x) => x.replace("DIR", d))], {
+  prep(d);
+  const argv = ["bun", path.join(ROOT, "src", "main.ts"), ...args.map((x) => x.replace("DIR", d))];
+  // (piped: through a pipe of the system's, which holds 64 kB; the exit code is then cat's)
+  const proc = Bun.spawnSync(piped ? ["sh", "-c", "\"$@\" | cat", "sh", ...argv] : argv, {
     cwd: d, stdout: "pipe", stderr: "pipe",
     env: { ...process.env, ...Object.fromEntries(Object.entries(env).map(([k, v]) => [k, v.replace("DIR", d)])) },
   });
@@ -164,6 +167,19 @@ await cli("cli_refine", ["refine.bend", "--split-depth", "0", "--timeout", "2", 
     : holes(d, "refine.bend") !== 2 ? "the partial proof was not written"
     : await bend_check(path.join(d, "refine.bend"));
 }, { CANONICAL_BEND_REPLIES: "DIR/refine.replies.json" });
+// a report longer than a pipe holds (the model's term is long) comes out whole
+await cli("cli_refine_long", ["refine.bend", "--hole", "add_zero", "--split-depth", "0", "--timeout", "2", "--refine", "--json", "--dry-run"], (d, out, code) => {
+  let hs: Array<{ status: string; term: string }>;
+  try {
+    hs = JSON.parse(out).holes;
+  } catch {
+    return "the report is cut: " + String(out.length) + " characters";
+  }
+  return hs[0].status !== "filled" || hs[0].term.length < 100_000 ? "the hole: " + hs[0].status : null;
+}, { CANONICAL_BEND_REPLIES: "DIR/long.replies.json" }, (d) => {
+  fs.writeFileSync(path.join(d, "long.replies.json"),
+    JSON.stringify(["```bend\nmatch x:\n  # " + "long ".repeat(20_000) + "\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```"]));
+}, true);
 // without --refine nothing is asked, and --partial alone is refused
 await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");

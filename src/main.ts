@@ -461,7 +461,9 @@ async function main(): Promise<number> {
   }
 }
 
-main().then((code) => process.exit(code), (e) => {
+// what was written to a pipe is not all out when the write returns (a --json
+// report with a long term is more than a pipe holds): the exit waits for it
+main().then((code) => process.stdout.end(() => process.exit(code)), (e) => {
   if (e instanceof Misuse) {
     process.stderr.write("canonical-bend: " + e.why + "\n\n" + USAGE + "\n");
     process.exit(2);

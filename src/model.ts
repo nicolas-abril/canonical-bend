@@ -158,7 +158,7 @@ function model_claude(id: string, log: (msg: string) => void): Model {
           if (late) {
             throw new ModelError("the claude command gave no answer in 15 minutes");
           }
-          let r: { result?: unknown; is_error?: unknown; usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number } };
+          let r: { result?: unknown; is_error?: unknown; total_cost_usd?: number; usage?: { input_tokens?: number; cache_read_input_tokens?: number; cache_creation_input_tokens?: number; output_tokens?: number } };
           try {
             r = JSON.parse(out);
           } catch {
@@ -169,7 +169,8 @@ function model_claude(id: string, log: (msg: string) => void): Model {
           }
           const u = r.usage ?? {};
           log("    " + id + ": " + String((u.input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0))
-            + " tokens in (" + String(u.cache_read_input_tokens ?? 0) + " cached), " + String(u.output_tokens ?? 0) + " out");
+            + " tokens in (" + String(u.cache_read_input_tokens ?? 0) + " cached), " + String(u.output_tokens ?? 0) + " out"
+            + (typeof r.total_cost_usd === "number" ? ", $" + r.total_cost_usd.toFixed(4) : ""));
           turns.push([text, r.result]);
           return r.result;
         },
