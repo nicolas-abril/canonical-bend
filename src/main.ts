@@ -39,6 +39,8 @@ holes filled. Says how each hole was filled, or why it was not.
   --no-forward       no steps on the hypotheses before the search: opening
                      the ones with one constructor, the consequences of an
                      equation between constructors, substitution
+  --no-side-goals    a lemma's equation hypotheses are not left as holes of
+                     their own: the search writes their proofs out itself
   --json             the report as JSON
   --verbose          the searches, on stderr
   --dump DIR         write every problem given to Canonical to DIR, as JSON

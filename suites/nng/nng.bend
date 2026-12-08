@@ -21,6 +21,8 @@
 #   its last parameter and answers Empty;
 # - `a ≤ b` is the game's own `∃ c, b = a + c` (Le below), not Lean's
 #   inductive Nat.le, so Nat.le.dest and Nat.le.intro are not premises;
+#   le_trans, which Lean's Nat.le proves with no arithmetic, has add_assoc
+#   as a premise: the two witnesses are added;
 # - Lean's axioms pred and is_zero are functions here, and their axioms
 #   pred_succ, is_zero_zero and is_zero_succ are proved;
 # - Nat.succ.inj and Nat.zero_ne_add_one are succ_inj and zero_ne_succ;
@@ -389,7 +391,7 @@ def le_succ_self(+x: Nat) -> Le(x, 1n+x):
   ?TODO
 
 # lean: canonical
-# premises:
+# premises: add_assoc
 def le_trans(+x: Nat, +y: Nat, +z: Nat, +hxy: Le(x, y), +hyz: Le(y, z)) -> Le(x, z):
   ?TODO
 

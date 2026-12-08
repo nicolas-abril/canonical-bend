@@ -31,6 +31,7 @@ export type Problem = {
   locals: Map<string, number>;   // a local's IR name to its context index
   ihs: Map<string, IH>;
   gctrs: Map<string, Name>;   // the goal's constructors at the goal's type, by their names in the problem
+  plain: IR.IRDecl | null;       // the problem with no side goals, when `decl` has some
   sides: Map<string, string>;    // a symbol whose equation arguments are side goals, to the symbol it stands for
   binders: string[];             // the IR names of the goal's own binders
   notes: string[];
@@ -67,7 +68,12 @@ function side_variant(d: IR.IRDecl): IR.IRDecl | null {
     any = true;
     return { ...q, typ: IR.expr(IR.spine(SIDE, T.spine.args)) };
   });
-  return any ? { name: "%s:" + d.name, typ: { ...typ, params }, equations: [] } : null;
+  // (a result that is one of its own parameters applied fits every goal:
+  // with its equations left open it says nothing)
+  if (!any || typ.params.some((q) => q.name === typ.spine.head)) {
+    return null;
+  }
+  return { name: "%s:" + d.name, typ: { ...typ, params }, equations: [] };
 }
 
 function side_specials(linear: boolean): IR.IRDecl[] {
@@ -204,6 +210,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
   // it; through the constructor's general type it would be a type the search
   // builds, which it does not compute in.
   const gctrs = new Map<string, Name>();
+  const bases: IR.IRDecl[] = [];
   tr.guard(() => {
     const G = B.term_force(B.term_wnf(book, info.goal));
     if (G.$ !== "ADT") {
@@ -217,13 +224,19 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
         dependent = dependent || mentions(B.term_lower(all.A, info.bnd.length + j), info.bnd.length, info.bnd.length + j);
         tel = all.B(B.Var(all.k, info.bnd.length + j));
       }
-      if (dependent) {
-        tr.guard(() => {
-          const name = "%ctr" + String(gctrs.size);
-          params.push(IR.decl(name, tr.type(B.tele_fill(book, ctr.T, G.x, info.ctx), sc)));
+      tr.guard(() => {
+        const name = "%ctr" + String(gctrs.size);
+        const d = IR.decl(name, tr.type(B.tele_fill(book, ctr.T, G.x, info.ctx), sc));
+        if (dependent) {
+          params.push(d);
           gctrs.set(name, ctr.k);
-        }, () => {});
-      }
+        } else if (side_variant(d) !== null) {
+          // the constructor itself does as well as this one, but for a
+          // field that is an equation, which can then be a side goal
+          bases.push(d);
+          gctrs.set(name, ctr.k);
+        }
+      }, () => {});
     }
   }, () => {});
 
@@ -272,6 +285,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
 
   let lets = tr.lets();
   const sides = new Map<string, string>();
+  const bare = { params: params.concat(goal.params), lets, spine: goal.spine };
   if (opts.side && side) {
     const more: IR.IRDecl[] = [];
     for (const g of tr.globals.values()) {
@@ -283,10 +297,10 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
     }
     // a hypothesis or an induction hypothesis with an equation to prove: a
     // use of its variant is a use of it
-    for (const d of params.slice()) {
+    for (const d of params.concat(bases)) {
       const v = side_variant(d);
       if (v !== null) {
-        const uses = (d.usage?.uses ?? []).concat(ihs.has(d.name) ? [] : [d.name]);
+        const uses = (d.usage?.uses ?? []).concat(locals.has(d.name) ? [d.name] : []);
         params.push(tr.linear ? IR.used(v, ihs.has(d.name) ? d.usage?.quantity ?? 2 : 2, uses) : v);
         sides.set(v.name, d.name);
       }
@@ -296,7 +310,7 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
     }
   }
   const decl = IR.decl("goal", { params: params.concat(goal.params), lets, spine: goal.spine });
-  return { decl, tr, locals, ihs, gctrs, sides, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
+  return { decl, plain: sides.size > 0 ? IR.decl("goal", bare) : null, tr, locals, ihs, gctrs, sides, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
 }
 
 // Printing

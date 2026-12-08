@@ -24,8 +24,8 @@ const MILLIS = 400;
 function values(book: Book, A0: HTerm, depth: number): HTerm[] {
   const A = B.term_force(B.term_wnf(book, A0));
   if (A.$ === "Eql") {
-    const l = B.term_snf(book, A.a);
-    const r = B.term_snf(book, A.b);
+    const l = norm(book, A.a);
+    const r = norm(book, A.b);
     return value(l) && value(r) && B.term_compare("EQ", book, l, r, 0) ? [B.Rfl()] : [];
   }
   if (A.$ !== "ADT") {
@@ -63,9 +63,37 @@ function values(book: Book, A0: HTerm, depth: number): HTerm[] {
   return out;
 }
 
+// bend2's normal form of a term down its constructors, or null past `NODES`
+// of them: a number computed in successors (2^32 by Nat.pow) is a chain that
+// term_snf follows until the stack ends, a gigabyte later. What is not a
+// constructor or a literal is left as it is (it is not a value).
+const NODES = 4000;
+
+export function norm(book: Book, t: HTerm, left: { n: number } = { n: NODES }): HTerm | null {
+  if (--left.n < 0) {
+    return null;
+  }
+  const w = B.term_force(B.term_wnf(book, t));
+  if (w.$ !== "Ctr") {
+    return w;
+  }
+  const xs: HTerm[] = [];
+  for (const x of w.x) {
+    const y = norm(book, x, left);
+    if (y === null) {
+      return null;
+    }
+    xs.push(y);
+  }
+  return B.Ctr(w.k, xs);
+}
+
 // a closed term made of constructors and literals alone (no floats: a NaN
 // is not equal to itself)
-function value(t0: HTerm): boolean {
+function value(t0: HTerm | null): t0 is HTerm {
+  if (t0 === null) {
+    return false;
+  }
   const t = B.term_force(t0);
   return (t.$ === "Lit" && t.k !== "F32") || (t.$ === "Ctr" && t.x.every(value));
 }
@@ -94,8 +122,8 @@ export function refute(info: HoleInfo): string | null {
         return null;
       }
       const t0 = performance.now();
-      const l = B.term_snf(book, R.a);
-      const r = B.term_snf(book, R.b);
+      const l = norm(book, R.a);
+      const r = norm(book, R.b);
       // an instance that is slow to evaluate is the last: the next ones are
       // larger
       if (performance.now() - t0 > MILLIS / 4) {
@@ -226,8 +254,8 @@ export function refute_goal(info: HoleInfo, millis: number = 30): boolean {
           return false;
         }
         const t0 = performance.now();
-        const l = B.term_snf(book, G.a);
-        const r = B.term_snf(book, G.b);
+        const l = norm(book, G.a);
+        const r = norm(book, G.b);
         over = over || performance.now() - t0 > millis / 4;
         return value(l) && value(r) && !B.term_compare("EQ", book, l, r, 0);
       }
@@ -239,8 +267,8 @@ export function refute_goal(info: HoleInfo, millis: number = 30): boolean {
         const A = B.term_force(B.term_wnf(book, W.A));
         const R = B.term_force(B.term_wnf(book, W.B(B.Rfl())));
         if (A.$ === "Eql" && R.$ === "ADT" && B.book_adt(book, R, B.ctx_nil()).c.length === 0) {
-          const l = B.term_snf(book, A.a);
-          const r = B.term_snf(book, A.b);
+          const l = norm(book, A.a);
+          const r = norm(book, A.b);
           return value(l) && value(r) && !B.term_compare("EQ", book, l, r, 0)
             && go(j + 1, new Map(env).set(order[j].i, B.term_lower(B.Rfl(), 0)));
         }

@@ -30,7 +30,10 @@ export function engine_path(given?: string): string {
   return bin;
 }
 
-export async function engine_run(problem: IRDecl, o: EngineOptions, on_term: (t: IRSpine) => Promise<boolean>): Promise<EngineResult> {
+// `ctl.stop`, set here, ends the run from outside (it then ends "stopped").
+export type EngineCtl = { stop: (() => void) | null };
+
+export async function engine_run(problem: IRDecl, o: EngineOptions, on_term: (t: IRSpine) => Promise<boolean>, ctl?: EngineCtl): Promise<EngineResult> {
   // the problem goes by file: a pipe to a process that may end early (it
   // refuses its arguments, it is out of memory) breaks under the writer
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canonical-problem-"));
@@ -61,6 +64,21 @@ export async function engine_run(problem: IRDecl, o: EngineOptions, on_term: (t:
   const dec = new TextDecoder();
   let buf = "";
   let over = false;
+  const stop = (): void => {
+    // the engine answers SIGTERM with its last line, for the steps
+    if (!over) {
+      over = true;
+      result.done = "stopped";
+      delete result.error;
+      if (proc.exitCode === null) {
+        proc.kill("SIGTERM");
+        setTimeout(() => proc.kill("SIGKILL"), 2000).unref();
+      }
+    }
+  };
+  if (ctl !== undefined) {
+    ctl.stop = stop;
+  }
   const line = async (text: string): Promise<void> => {
     if (text.trim() === "") {
       return;
@@ -72,19 +90,14 @@ export async function engine_run(problem: IRDecl, o: EngineOptions, on_term: (t:
       }
       result.found += 1;
       busy = true;
-      let stop: boolean;
+      let enough: boolean;
       try {
-        stop = await on_term(msg.term);
+        enough = await on_term(msg.term);
       } finally {
         busy = false;
       }
-      if (stop) {
-        // the engine answers SIGTERM with its last line, for the steps
-        over = true;
-        result.done = "stopped";
-        delete result.error;
-        proc.kill("SIGTERM");
-        setTimeout(() => proc.kill("SIGKILL"), 2000).unref();
+      if (enough) {
+        stop();
       }
     } else if (msg.done !== undefined) {
       result.done = over ? "stopped" : msg.done;

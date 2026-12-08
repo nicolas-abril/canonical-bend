@@ -98,6 +98,11 @@ link it from a directory of your `PATH` to call it from anywhere.
                        bend2 refuses them one by one
     --no-simp          no rewriting of an equation's sides with the equations
                        at hand (premises, hypotheses, induction hypotheses)
+    --no-forward       no steps on the hypotheses before the search: opening
+                       the ones with one constructor, the consequences of an
+                       equation between constructors, substitution
+    --no-side-goals    a lemma's equation hypotheses are not left as holes of
+                       their own: the search writes their proofs out itself
     --json             the report as JSON
     --verbose          the searches and every candidate, on stderr
     --dump DIR         write every problem given to Canonical to DIR, as JSON
@@ -161,6 +166,8 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
 3. **`{==}` first.** A goal that is an equation is offered `{==}` before
    any search: bend2 computes both sides itself, with its literals and its
    native arithmetic, which the search's own evaluator only approximates.
+   So is a constructor of the goal whose fields are all equations that hold
+   by evaluation (`Inr{{==}}` for `Or(.., {37n == 37n : Nat})`).
 4. **Rewriting.** What `simp` is to Lean's Canonical, with the proof written
    out, since bend2 has no tactic to replay one (`src/simp.ts`). Both sides
    of an equation are put in bend2's normal form and rewritten, left to
@@ -176,7 +183,26 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
    its variables, like commutativity, is applied last and only when it brings
    the smaller term forward, which sorts a sum instead of looping; a step
    that would use a linear variable once too often is not taken.
-5. **Problem.** Goal, context and the definitions they reach become one
+5. **Steps on the hypotheses.** What Lean's front end does to a goal before
+   Canonical sees it, as Bend statements in front of the hole
+   (`src/forward.ts`). bend2 has no tactic for any of it, but its rewrite
+   `%e : P; body`, a pattern on the left of `=` and a lambda-match in a
+   motive are enough:
+   - an equation between two different constructors closes the goal
+     (`e : {1n+a == 0n : Nat}`: the motive is `Unit` at one constructor and
+     `Empty` at the other, so `%e : motive; Unit{}` is a value of `Empty`);
+   - an equation between two uses of one constructor gives the equations of
+     its fields, by a rewrite whose motive projects the field;
+   - a hypothesis of a datatype with one constructor is opened into its
+     fields (`(c, p) = h`), and so is a recursive call whose result is one
+     (through a lambda-match: a call cannot stand on the right of a pattern);
+   - a hypothesis `x == t` or `t == x` on a variable rewrites a goal that is
+     not an equation (the ones that are go through rewriting, above).
+
+   The first step bend2 accepts is taken, and the hole it leaves is filled
+   like any other, more steps included. A linear hypothesis a step consumed
+   is gone for what follows.
+6. **Problem.** Goal, context and the definitions they reach become one
    Canonical problem (`src/translate.ts`, `src/problem.ts`):
    - a datatype is a type former and its constructors (with the datatype's
      parameters as arguments again: bend2 leaves them out of constructor
@@ -209,8 +235,20 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
      def's left-hand side, a hypothesis whose type is the def's own type at
      that variable, with the parameters before it as they are and the ones
      after it free. That is the recursive call bend2's termination check
-     accepts, and it prints as one.
-6. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
+     accepts, and it prints as one;
+   - the goal's own constructors, with the datatype's parameters filled in
+     from the goal: the type of a field that speaks of the fields before it
+     (the equation about a witness, in `Sigma<.., Nat, c => {b == add(a, c)}>`)
+     is then part of the problem's statement, and the search computes with
+     it while it looks for the witness;
+   - side goals: a lemma, a hypothesis, an induction hypothesis or one of
+     those constructors with an equation among its arguments is also given
+     with that argument left open. The search goes by size, and the proof of
+     such an equation written out (`Equal.trans` with all its sides) is
+     larger than the use of the lemma it is an argument of; so the candidate
+     comes back as `cancel_right(a, b, n, ?TODO)`, and the hole is filled
+     after it, as any hole is: `{==}`, rewriting, a search of its own.
+7. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
    (erased), linear, or `+` (any number of uses). The engine counts as bend2's
    checker does: an argument for a `-` parameter is dead and nothing in it is
    a use (types, the endpoints of an equality, a rewrite's motive, a
@@ -222,18 +260,24 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
    sits in an erased position itself is searched without counting (the tool
    asks bend2: only where uses count does bend2 refuse the def's bare name
    for not being a smaller call).
-7. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
+8. **Search.** Canonical runs on the hole as it stands. A hole that is a whole
    statement can also be split: on each variable a `match` may scrutinize
    there, and on each pair of them, the tool writes the `match` with a hole
    per case and fills the cases in order as holes of their own, bend2 saying
    what each case's goal and context are; cases may be split again
-   (`--split-depth`). A first round runs no search at all: `{==}` and
+   (`--split-depth`). A recursive call whose result is a sum that states
+   something (`Or` of two equations) is split the same way, by a
+   lambda-match applied to the call, with a hole in each arm. A goal inside
+   a def is first evaluated at small values of the variables in scope, as
+   the def's statement is before anything: false at an instance its
+   hypotheses admit, it has no proof, and neither the case nor the candidate
+   that led to it is searched. A first round runs no search at all: `{==}` and
    rewriting, at the hole and under each match, for at most a second, which
    is where most proofs by induction end. Then the strategies share the
    hole's time by rounds of growing slices (0.25 s, 1 s, 4 s, ...), so a
    quick proof by induction is not starved by a direct search that never
    ends.
-8. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
+9. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
    checks the whole file. A term is kept when the file checks, or when bend2
    only stops at a comparison that a hole still open blocks. That is also how
    a program meets its examples: defs below the hole that compute with it

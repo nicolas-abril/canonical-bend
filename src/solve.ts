@@ -22,8 +22,9 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { B, type Err } from "./bend.ts";
-import { engine_run, type EngineOptions } from "./engine.ts";
-import { forward_steps, type Forward } from "./forward.ts";
+import { engine_run, type EngineCtl, type EngineOptions, type EngineResult } from "./engine.ts";
+import type { IRSpine } from "./ir.ts";
+import { forward_steps, type Cases, type Forward } from "./forward.ts";
 import { MARK, TODO, probe, visible, type HoleInfo, type Probe } from "./holes.ts";
 import { names_taken, problem_build, solution_show, type Options, type Problem } from "./problem.ts";
 import { refute, refute_goal } from "./refute.ts";
@@ -71,14 +72,18 @@ export type Report = {
 // A hole, as the text before and after it.
 type Site = { pre: string; post: string };
 
-type Split = { vars: number[]; skel: string; holes: number[]; ok: boolean | null };
+// (`what`, `spent`: a split that is not a match on variables says what it
+// is, and which hypotheses it consumes)
+type Split = { vars: number[]; skel: string; holes: number[]; ok: boolean | null; what?: string; spent?: string[] };
 
 type State = {
   probe: Probe;
   problem: Problem | Unsupported | null;
   taken: Set<string>;
   // where bend2 fails with the hole left as ?TODO, if it does
-  baseline: Checked;
+  // (only what a later check is compared with: the whole check holds
+  // bend2's book of the package, once more for every hole visited)
+  baseline: { spn: Err["spn"]; err: Err | null };
   def: string | null;
   live: boolean;         // bend2 counts uses at the hole
   skips: number;         // terms of the last search with no spelling
@@ -92,6 +97,8 @@ type State = {
   // accepts stands, and the search goes on at the hole it leaves
   forward: Array<Forward & { ok: boolean | null }> | undefined;
   exhausted: boolean;
+  // the search with no side goals found all it has
+  plain_out: boolean;
   tried: number;
   refused: Set<string>;
   // candidates with side goals that are not proved yet, nor known to fail
@@ -147,7 +154,11 @@ export class Solver {
   private refusals = 0;
   private searches = 0;
   private steps = 0;
-  private last_refusal: string | null = null;
+  // what bend2 said of the last term it refused, printed when asked for
+  private refusal: () => string | null = () => null;
+  private get last_refusal(): string | null {
+    return this.refusal();
+  }
   private dumps = 0;
   // the holes rewriting left, each with the linear variables the proof
   // around it consumes: they are not rewritten again
@@ -158,6 +169,14 @@ export class Solver {
   private readonly spent = new Map<string, Set<string>>();
   // the holes that are side goals of a candidate: they leave none themselves
   private readonly inner = new Set<string>();
+  // whether uses count at a hole, where it is known without asking bend2
+  private readonly lives = new Map<string, boolean>();
+  // where bend2 fails with the first hole left as ?TODO
+  private first: { spn: Err["spn"]; err: Err | null; books: Array<HoleInfo["book"] | undefined> } | null = null;
+  // bend2 checks the file in under a tenth of a second
+  private quick = false;
+  // bend2's book at the first hole visited, for every hole of its def
+  private shared: { def: string; book: HoleInfo["book"] } | null = null;
 
   constructor(private readonly ws: Workspace, private readonly file: string, private readonly o: SolveOptions) {}
 
@@ -205,12 +224,13 @@ export class Solver {
   private async accept(site: Site, st: State, text: string, past: boolean = false): Promise<boolean> {
     this.tick();
     const c = await this.ws.check_with(this.file, site.pre + text + site.post);
-    if (c.fail === null) {
+    // (the text of a failure is made when read: it is not read here)
+    if (c.err === null && c.fail === null) {
       return true;
     }
     if (past) {
       const at = c.err?.spn;
-      const here = st.baseline.err?.spn;
+      const here = st.baseline.spn;
       return c.err !== null && this.open(c.err) && at !== undefined && here !== undefined
         && at.file.ns === here.file.ns && at.beg >= site.pre.length + text.length;
     }
@@ -232,7 +252,7 @@ export class Solver {
       && b.spn !== undefined && c.err.spn !== undefined && b.spn.file.ns === c.err.spn.file.ns && same(b, c.err)) {
       return true;
     }
-    this.last_refusal = c.fail;
+    this.refusal = () => c.fail;
     return false;
   }
 
@@ -244,10 +264,49 @@ export class Solver {
       const mark = await this.ws.check_with(this.file, site.pre + "?" + MARK + site.post);
       const pr = probe(mark);
       this.tick();
-      const baseline = await this.ws.check_with(this.file, site.pre + TODO + site.post);
+      // Where bend2 fails with the hole left open is asked once, at the
+      // first hole: the holes under it (a case, a step's, a side goal) are
+      // in the same def, and an error of the file's outside it is the same
+      // for them.
+      let first = this.first;
+      if (first === null) {
+        this.tick();
+        const whole = await this.ws.check_with(this.file, site.pre + TODO + site.post);
+        // an error of the file's that is not the hole's def's is compared
+        // with the ones candidates end at: it alone is kept whole
+        first = {
+          spn: whole.err?.spn,
+          err: whole.err !== null && whole.err.def !== (pr.ok ? pr.info.def : null) ? whole.err : null,
+          books: [whole.book, whole.err?.bok],
+        };
+        this.first = first;
+      }
+      const baseline = { spn: first.spn, err: first.err };
+      // The book at a hole is the book at any other hole of the same def,
+      // up to that def's own body: one is kept for all of them.
+      if (pr.ok) {
+        if (this.shared === null) {
+          this.shared = { def: pr.info.def, book: pr.info.book };
+        } else if (this.shared.def === pr.info.def) {
+          pr.info.book = this.shared.book;
+        }
+      }
+      // Every term and every place of a check leads back to its book (a
+      // span names its file, whose parse holds the book), so whatever of a
+      // hole is kept would keep the whole package as bend2 read it for
+      // that one check. The books of these checks are emptied instead: what
+      // is kept of them is evaluated in the shared one.
+      for (const b of [mark.book, mark.err?.bok, ...(first.err === null ? first.books.splice(0) : [])]) {
+        if (b !== undefined && b !== this.shared?.book) {
+          b.tlds = {};
+          b.ctrs = {};
+          b.order = [];
+          b.tmps = {};
+        }
+      }
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, plain_out: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -255,7 +314,12 @@ export class Solver {
         // Whether the hole is where uses count: there, and only there,
         // bend2 refuses the def's own name for not being a smaller call
         // (in an erased position it goes on to compare types).
-        if (this.o.linear) {
+        const known = this.lives.get(key);
+        if (known !== undefined) {
+          // a statement after a step on the hypotheses counts as the hole
+          // the step was taken at
+          st.live = known;
+        } else if (this.o.linear) {
           this.tick();
           const e = (await this.ws.check_with(this.file, site.pre + B.name_show(info.file, info.def) + site.post)).err;
           st.live = e !== null && typeof e.exp === "string" && e.exp.startsWith("a call smaller than")
@@ -294,21 +358,29 @@ export class Solver {
   private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number): Promise<void> {
     this.tick();
     const stmt = is_stmt(site);
+    // With side goals the problem has every lemma with an equation to prove
+    // twice, and the engine makes half the steps a second. So the problem
+    // without them is searched beside it, at the speed it always had: two
+    // engines, their terms taken one at a time, the memory and the threads
+    // shared out.
+    const both = problem.plain !== null && !st.plain_out;
+    const decls = both && problem.plain !== null ? [problem.plain, problem.decl] : [problem.decl];
     if (this.o.dump !== null) {
       fs.mkdirSync(this.o.dump, { recursive: true });
-      fs.writeFileSync(path.join(this.o.dump, info.def.replace(/[^A-Za-z0-9_.]/g, "_") + "." + String(this.dumps++) + ".json"), JSON.stringify(problem.decl));
+      for (const decl of decls) {
+        fs.writeFileSync(path.join(this.o.dump, info.def.replace(/[^A-Za-z0-9_.]/g, "_") + "." + String(this.dumps++) + ".json"), JSON.stringify(decl));
+      }
     }
     this.searches += 1;
     let checked = 0;
     let skips = 0;
-    // the side goals of this search's candidates share twice its time, an
+    // the side goals of this search's candidates share half its time, an
     // eighth of it each (the next round, four times longer, comes back to
-    // the ones still open)
-    let aside = 2 * slice;
+    // the ones still open); in a round too short for a search of their own
+    // they get what costs none
+    let aside = slice / 2;
     const key = site.pre + "\u0000" + site.post;
-    const r = await engine_run(problem.decl, {
-      ...this.o.engine, timeout: Math.min(slice, this.remaining()), count: this.o.count + st.refused.size + st.pending.size + st.skips,
-    }, async (term) => {
+    const on_term = async (term: IRSpine): Promise<boolean> => {
       const text = solution_show(problem, info, st.taken, term, stmt);
       if (text === null) {
         skips += 1;
@@ -341,7 +413,8 @@ export class Solver {
           const ck = cs.pre + "\u0000" + cs.post;
           this.inner.add(ck);
           this.inherit(key, cs);
-          const sub = await this.solve(cs, this.o.split_depth, Math.min(aside, slice / 8), true);
+          this.lives.set(ck, st.live);
+          const sub = await this.solve(cs, this.o.split_depth, slice / 8 < 0.05 ? 0 : Math.min(aside, slice / 8), true);
           if (sub === null) {
             dead = (await this.state(cs)).dead;
             break;
@@ -377,18 +450,74 @@ export class Solver {
       }
       st.refused.add(text);
       this.refusals += 1;
-      this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
+      if (this.o.verbose) {
+        this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
+      }
       return checked >= this.o.count || this.remaining() <= 0;
-    });
-    this.steps += r.steps;
+    };
+    const eo: EngineOptions = {
+      ...this.o.engine, timeout: Math.min(slice, this.remaining()), count: this.o.count + st.refused.size + st.pending.size + st.skips,
+      max_mem: both ? Math.max(64, Math.floor(this.o.engine.max_mem / 2)) : this.o.engine.max_mem,
+      // (and the threads: two engines with all of them each get in each
+      // other's way, and make half the steps)
+      threads: both ? Math.max(1, Math.floor(this.o.engine.threads / 2)) : this.o.engine.threads,
+    };
+    const ctls: EngineCtl[] = decls.map(() => ({ stop: null }));
+    let turn: Promise<unknown> = Promise.resolve();
+    let halted = false;
+    const taken = (i: number) => (term: IRSpine): Promise<boolean> => {
+      const mine = turn.then(async () => {
+        if (halted) {
+          return true;
+        }
+        // (one that throws, the hole's time being up, ends the other too)
+        let stop = true;
+        try {
+          stop = await on_term(term);
+        } finally {
+          if (stop) {
+            halted = true;
+            ctls.forEach((c, j) => j === i || c.stop === null ? undefined : c.stop());
+          }
+        }
+        return stop;
+      });
+      turn = mine.catch(() => undefined);
+      return mine;
+    };
+    // (the search has given its count of candidates when one engine has:
+    // the other does not run on to the end of the slice)
+    const rs = await Promise.allSettled(decls.map((d, i) => engine_run(d, eo, taken(i), ctls[i]).then((x) => {
+      if (x.done === "count") {
+        halted = true;
+        ctls.forEach((c, j) => j === i || c.stop === null ? undefined : c.stop());
+      }
+      return x;
+    })));
+    const runs: EngineResult[] = [];
+    for (const x of rs) {
+      if (x.status === "rejected") {
+        throw x.reason;
+      }
+      runs.push(x.value);
+    }
+    const r = runs[runs.length - 1];
+    const show = (x: EngineResult): string => x.done + (x.error === undefined ? "" : ": " + x.error) + ", " + String(x.found) + " terms, " + String(x.steps) + " steps";
+    for (const x of runs) {
+      this.steps += x.steps;
+    }
     st.tried = slice;
     st.skips = Math.max(st.skips, skips);
-    this.log("  search (" + slice.toFixed(2) + "s): " + r.done + (r.error === undefined ? "" : ": " + r.error) + ", " + String(r.found) + " terms, " + String(r.steps) + " steps");
+    this.log("  search (" + slice.toFixed(2) + "s): " + (both ? show(runs[0]) + "; with side goals: " : "") + show(r));
+    if (both && runs[0].done === "exhausted") {
+      st.plain_out = true;
+    }
     if (st.solution === null && (r.done === "exhausted" || r.done === "error") && (st.pending.size === 0 || r.done === "error")) {
       // nothing more will come of this search, however long it runs
       st.exhausted = true;
       if (r.done === "error") {
-        this.last_refusal = "Canonical refused the problem: " + String(r.error);
+        const why = "Canonical refused the problem: " + String(r.error);
+        this.refusal = () => why;
       }
     }
   }
@@ -550,7 +679,9 @@ export class Solver {
           return st.solution;
         }
         this.refusals += 1;
-        this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
+        if (this.o.verbose) {
+          this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
+        }
       } else if (r !== null) {
         this.log("    rewriting, " + String(r.steps) + " steps, to a goal: " + r.text);
       }
@@ -563,12 +694,48 @@ export class Solver {
     // goes on, in place of this hole's own
     const key = site.pre + "\u0000" + site.post;
     if (st.forward === undefined) {
+      const cases: Cases[] = [];
       st.forward = this.o.forward && is_stmt(site)
-        ? forward_steps(info, st.taken, indent(site), this.forwarded.get(key) ?? new Set(), this.spent.get(key) ?? new Set()).map((f) => ({ ...f, ok: null })) : [];
+        ? forward_steps(info, st.taken, indent(site), this.forwarded.get(key) ?? new Set(), this.spent.get(key) ?? new Set(), cases).map((f) => ({ ...f, ok: null })) : [];
+      // the cases of a recursive call's result, after the matches
+      if (depth < this.o.split_depth) {
+        st.splits = st.splits.concat(cases.map((c) => ({ vars: [], skel: c.text, holes: c.holes, ok: null, what: c.what, spent: c.spent })));
+      }
     }
+    // The hole's own search comes before its steps, and goes on beside one
+    // that stands: a step may take apart the very hypothesis a lemma wants
+    // whole, and each step is a hole more for bend2 to check, which in a
+    // large package is where the time goes. Only a hole a step led to waits
+    // for its own steps: if one stands, the search is left to the hole at
+    // the end of them.
+    const search = async (alone: boolean): Promise<void> => {
+      if (st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
+        // with nothing else to try, the search may as well take all the time
+        await this.direct(site, st, info, st.problem, alone && (st.splits ?? []).length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice);
+      }
+    };
+    const led = this.forwarded.has(key);
+    // (a step that closes the goal costs one check: those first)
+    const steps = st.forward.filter((f) => f.hole === null).concat(st.forward.filter((f) => f.hole !== null));
     let stands = false;
-    for (const f of st.forward) {
+    let searched = false;
+    let waiting = false;
+    for (const f of steps) {
       if (f.ok === false) {
+        continue;
+      }
+      if (f.hole !== null && !led && !searched) {
+        searched = true;
+        await search(false);
+        if (st.solution !== null) {
+          return st.solution;
+        }
+      }
+      // where bend2 takes long over the file, the first round is the
+      // hole's own search and its matches, as it was before there were
+      // steps: every step is a hole more to check
+      if (f.hole !== null && !this.quick && slice > 0 && slice < 1) {
+        waiting = true;
         continue;
       }
       if (f.ok === null) {
@@ -576,8 +743,10 @@ export class Solver {
           this.candidates += 1;
         }
         f.ok = await this.accept(site, st, f.text);
-        this.log("  " + f.what + (f.ok ? "" : ": bend2 refuses it\n      " + f.text.split("\n")[0] + "\n      "
-          + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; ")));
+        if (this.o.verbose) {
+          this.log("  " + f.what + (f.ok ? "" : ": bend2 refuses it\n      " + f.text.split("\n")[0] + "\n      "
+            + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; ")));
+        }
         if (!f.ok) {
           if (f.hole === null) {
             this.refusals += 1;
@@ -592,6 +761,9 @@ export class Solver {
       const cs: Site = { pre: site.pre + f.text.slice(0, f.hole), post: f.text.slice(f.hole + TODO.length) + site.post };
       this.forwarded.set(cs.pre + "\u0000" + cs.post, new Set([...(this.forwarded.get(key) ?? []), f.tag]));
       this.spent.set(cs.pre + "\u0000" + cs.post, new Set([...(this.spent.get(key) ?? []), ...f.spent]));
+      if (is_stmt(cs)) {
+        this.lives.set(cs.pre + "\u0000" + cs.post, st.live);
+      }
       const s = await this.solve(cs, depth, slice, sub || st.splits.length > 0);
       if (s !== null) {
         const text = f.text.slice(0, f.hole) + s + f.text.slice(f.hole + TODO.length);
@@ -607,15 +779,15 @@ export class Solver {
         break;
       }
     }
-    if (!stands && st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
-      // with nothing else to try, the search may as well take all the time
-      await this.direct(site, st, info, st.problem, st.splits.length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice);
+    const own = !stands || !led;
+    if (own && !searched) {
+      await search(!stands && !waiting);
       if (st.solution !== null) {
         return st.solution;
       }
     }
     // the goal rewriting left, searched as a hole of its own
-    if (!stands && st.simp !== null && st.simp.ok !== false) {
+    if (own && st.simp !== null && st.simp.ok !== false) {
       const sm = st.simp;
       if (sm.ok === null) {
         sm.ok = await this.accept(site, st, sm.skel);
@@ -640,10 +812,12 @@ export class Solver {
         }
       }
     }
-    for (const sp of st.splits) {
+    // (a hole between two steps leaves its matches to the hole at the end
+    // of them, where the fields the steps opened are all in scope)
+    for (const sp of led && stands ? [] : st.splits) {
       if (sp.ok === null) {
         sp.ok = await this.accept(site, st, sp.skel);
-        this.log("  match on " + sp.vars.map((i) => info.bnd[i]).join(", ") + (sp.ok ? "" : ": bend2 refuses it"));
+        this.log("  " + (sp.what ?? "match on " + sp.vars.map((i) => info.bnd[i]).join(", ")) + (sp.ok ? "" : ": bend2 refuses it"));
       }
       if (!sp.ok) {
         continue;
@@ -656,6 +830,10 @@ export class Solver {
         const off = sp.holes[done] + delta;
         const cs: Site = { pre: site.pre + text.slice(0, off), post: text.slice(off + TODO.length) + site.post };
         this.inherit(key, cs);
+        this.lives.set(cs.pre + "\u0000" + cs.post, st.live);
+        if (sp.spent !== undefined) {
+          this.spent.set(cs.pre + "\u0000" + cs.post, new Set([...(this.spent.get(key) ?? []), ...sp.spent]));
+        }
         const s = await this.solve(cs, depth + 1, slice);
         if (s === null) {
           if ((await this.state(cs)).dead) {
@@ -674,7 +852,7 @@ export class Solver {
         sp.ok = false;
       }
     }
-    st.dead = !stands && st.exhausted && st.splits.every((sp) => sp.ok === false) && (st.simp === null || st.simp.ok === false);
+    st.dead = !stands && !waiting && st.exhausted && st.splits.every((sp) => sp.ok === false) && (st.simp === null || st.simp.ok === false);
     return null;
   }
 
@@ -719,6 +897,9 @@ export class Solver {
         this.o.avoid.add(st0.probe.info.def);
         this.log("  " + cex);
       } else if (this.o.simp && per < 0.1) {
+        // (and where a check is a few milliseconds, the steps on the
+        // hypotheses are taken from the first round on: see solve)
+        this.quick = per < 0.02;
         this.deadline = performance.now() + Math.min(1, this.o.timeout / 8) * 1000;
         try {
           term = await this.solve(site, 0, 0);

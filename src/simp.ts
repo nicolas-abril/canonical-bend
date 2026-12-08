@@ -39,6 +39,7 @@ const MAX_STEPS = 64;       // rewrites of one side
 const MAX_RULES = 400;
 const MAX_NODES = 40000;    // nodes normalized for one hole
 const MAX_SIZE = 6000;      // a term's key, in characters
+const MAX_DEPTH = 400;      // a normal form, in nested constructors
 
 class Over {}
 
@@ -210,14 +211,17 @@ class Rewriter {
   }
 
   // bend2's normal form, outside binders
-  nf(t: HTerm): HTerm {
-    if (--this.fuel < 0) {
+  // (not past MAX_DEPTH constructors deep: a number computed in successors,
+  // 2^32 by Nat.pow, is a chain whose every link holds the rest of the
+  // computation, and memory goes long before the fuel does)
+  nf(t: HTerm, depth: number = 0): HTerm {
+    if (--this.fuel < 0 || depth > MAX_DEPTH) {
       throw new Over();
     }
     const tm = B.term_force(B.term_wnf(this.book, t));
     switch (tm.$) {
-      case "App": return ht({ $: "App", f: tm.f.$ === "Ref" ? tm.f : this.nf(tm.f), x: this.nf(tm.x) });
-      case "Ctr": return ht({ $: "Ctr", k: tm.k, x: tm.x.map((x) => this.nf(x)) });
+      case "App": return ht({ $: "App", f: tm.f.$ === "Ref" ? tm.f : this.nf(tm.f, depth + 1), x: this.nf(tm.x, depth + 1) });
+      case "Ctr": return ht({ $: "Ctr", k: tm.k, x: tm.x.map((x) => this.nf(x, depth + 1)) });
       default: return tm;
     }
   }

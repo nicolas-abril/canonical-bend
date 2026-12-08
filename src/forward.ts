@@ -33,6 +33,11 @@ import { induction_calls } from "./simp.ts";
 // linear is gone for whatever fills the hole.
 export type Forward = { tag: string; what: string; text: string; hole: number | null; spent: string[] };
 
+// A recursive call whose result is of a datatype with several constructors,
+// taken apart by a lambda-match with one hole in each arm: the case split
+// Lean's Canonical makes with the type's recursor.
+export type Cases = { what: string; text: string; holes: number[]; spent: string[] };
+
 // whether a lowered term names a variable of index `from` up to `to`
 export function mentions(t: unknown, from: number, to: number): boolean {
   if (typeof t !== "object" || t === null) {
@@ -64,11 +69,18 @@ function rename(t: unknown, i: number, k: string): unknown {
   return out;
 }
 
-export function forward_steps(info: HoleInfo, taken: Set<string>, ind: number, done: Set<string>, spent: Set<string>): Forward[] {
+const STEPS = 8;
+const SIZE = 400;
+
+export function forward_steps(info: HoleInfo, taken: Set<string>, ind: number, done: Set<string>, spent: Set<string>, cases: Cases[] = []): Forward[] {
   const book = info.book;
   const ctx = info.ctx;
   const n = info.bnd.length;
   const out: Forward[] = [];
+  // so many steps on the way to one hole are enough
+  if (done.size >= STEPS) {
+    return out;
+  }
   const pad = "\n" + " ".repeat(ind);
   const whnf = (t: HTerm): HTerm => {
     let x = B.term_force(B.term_wnf(book, t));
@@ -77,7 +89,26 @@ export function forward_steps(info: HoleInfo, taken: Set<string>, ind: number, d
     }
     return x;
   };
-  const show = (t: HTerm, top: number, bnd: Name[] = info.bnd): string => B.term_show(B.term_lower(t, n), top, bnd.slice(), info.file);
+  // (a term past SIZE applications is not printed, and the step that needs
+  // it is not taken: what is left of a number computed in successors, the
+  // predecessor of Nat.pow(2n, 32n), is a tree that doubles with every level)
+  const show = (t: HTerm, top: number, bnd: Name[] = info.bnd): string => {
+    let left = SIZE;
+    const walk = (x0: HTerm): void => {
+      if (--left < 0) {
+        throw new RangeError("a term too large to print");
+      }
+      const x = B.term_force(x0);
+      if (x.$ === "App") {
+        walk(x.f);
+        walk(x.x);
+      } else if (x.$ === "Ctr") {
+        x.x.forEach(walk);
+      }
+    };
+    walk(t);
+    return B.term_show(B.term_lower(t, n), top, bnd.slice(), info.file);
+  };
   const used = new Set<string>();
   const fresh = (base: string): string => {
     const b = /^[A-Za-z][A-Za-z0-9_]*$/.test(base) ? base : "x";
@@ -110,6 +141,12 @@ export function forward_steps(info: HoleInfo, taken: Set<string>, ind: number, d
     let tel = B.tele_fill(book, ctr.T, A.x, ctx);
     for (let j = 0; j < ctr.n; j++) {
       const all = B.tele_head(book, tel, ctx);
+      // a field of the datatype itself (a word's tail): opening it leads to
+      // opening that, with no end
+      const F = whnf(all.A);
+      if (F.$ === "ADT" && F.k === A.k) {
+        return null;
+      }
       names.push(fresh(/^[A-Za-z]/.test(all.k) ? all.k[0] : "x"));
       tel = all.B(B.Var(all.k, n + j));
     }
@@ -237,21 +274,85 @@ export function forward_steps(info: HoleInfo, taken: Set<string>, ind: number, d
 
   // destruct, a recursive call
   const tld = info.tld;
+  // a datatype that states something: an equation in a field of one of its
+  // constructors, or of a field's (a sum of pairs of a number and an
+  // equation). The result of a function, a Bool or a list, is not taken
+  // apart here: that is the program's own match to write.
+  const states = (A: HTerm, deep: number): boolean => {
+    const W = whnf(A);
+    if (W.$ === "Eql") {
+      return true;
+    }
+    if (W.$ !== "ADT" || deep === 0) {
+      return false;
+    }
+    return B.book_adt(book, W, ctx).c.some((ctr) => {
+      let tel = B.tele_fill(book, ctr.T, W.x, ctx);
+      for (let j = 0; j < ctr.n; j++) {
+        const all = B.tele_head(book, tel, ctx);
+        if (states(all.A, deep - 1)) {
+          return true;
+        }
+        tel = all.B(B.Var(all.k, n + j));
+      }
+      return false;
+    });
+  };
+  // the call's remaining arguments, from the variables in scope
+  const complete = (args: HTerm[], T: HTerm, left: number): HTerm[][] => {
+    const all = B.tele_open(book, T);
+    if (all === null) {
+      return [args];
+    }
+    const more: HTerm[][] = [];
+    for (const [i, a] of left === 0 ? [] : info.vars) {
+      if (more.length < 4 && visible(info, i) && B.term_compare("LE", book, a.T, all.A, n)) {
+        const v: HTerm = B.Var(a.k, i);
+        more.push(...complete(args.concat([v]), all.B(v), left - 1));
+      }
+    }
+    return more.slice(0, 4);
+  };
   if (tld !== null) {
     for (const ih of induction_calls(info)) {
       guard(() => {
-        const args = ih.prefix.concat([ih.y]);
-        const tag = "ih:" + args.map((x) => show(x, 0)).join(",");
-        const T = B.tele_fill(book, tld.T, args, ctx);
-        const A = whnf(T);
-        const fs = done.has(tag) || A.$ !== "ADT" ? null : fields(A);
-        if (fs !== null) {
-          // a pattern on the left of `=` takes a parameter or a field, not a
-          // call: its value goes to a lambda-match
-          const head = "{\\{" + B.name_show(info.file, fs.ctr.k) + ": " + fs.names.map((x) => x + " => ").join("");
-          const text = head + TODO + "} : " + show(T, 1) + " -> " + show(info.goal, 1) + "}("
-            + B.name_show(info.file, info.def) + "(" + args.map((x) => show(x, 0)).join(", ") + "))";
-          out.push({ tag, what: "open the recursive call on " + ih.y.k, text, hole: head.length, spent: args.flatMap((x, k) => info.qs[k]?.$ === "None" ? [] : names(x)) });
+        const first = ih.prefix.concat([ih.y]);
+        for (const args of complete(first, B.tele_fill(book, tld.T, first, ctx), 2)) {
+          used.clear();
+          const call = B.name_show(info.file, info.def) + "(" + args.map((x) => show(x, 0)).join(", ") + ")";
+          const tag = "ih:" + call;
+          const T = B.tele_fill(book, tld.T, args, ctx);
+          const A = whnf(T);
+          if (done.has(tag) || A.$ !== "ADT") {
+            continue;
+          }
+          const uses = args.flatMap((x, k) => info.qs[k]?.$ === "None" ? [] : names(x));
+          const tail = "} : " + show(T, 1) + " -> " + show(info.goal, 1) + "}(" + call + ")";
+          const cs = B.book_adt(book, A, ctx).c;
+          const fs = fields(A);
+          if (fs !== null) {
+            // a pattern on the left of `=` takes a parameter or a field, not
+            // a call: its value goes to a lambda-match
+            const head = "{\\{" + B.name_show(info.file, fs.ctr.k) + ": " + fs.names.map((x) => x + " => ").join("");
+            out.push({ tag, what: "open the recursive call " + call, text: head + TODO + tail, hole: head.length, spent: uses });
+          } else if (cs.length >= 2 && cs.length <= 4 && states(A, 3)) {
+            let text = "{\\{";
+            const holes: number[] = [];
+            for (const ctr of cs) {
+              used.clear();
+              let tel = B.tele_fill(book, ctr.T, A.x, ctx);
+              const xs: string[] = [];
+              for (let j = 0; j < ctr.n; j++) {
+                const all = B.tele_head(book, tel, ctx);
+                xs.push(fresh(/^[A-Za-z]/.test(all.k) ? all.k[0] : "x"));
+                tel = all.B(B.Var(all.k, n + j));
+              }
+              text += (holes.length === 0 ? "" : "; ") + B.name_show(info.file, ctr.k) + ": " + xs.map((x) => x + " => ").join("");
+              holes.push(text.length);
+              text += TODO;
+            }
+            cases.push({ what: "the cases of the recursive call " + call, text: text + tail, holes, spent: uses });
+          }
         }
       });
     }

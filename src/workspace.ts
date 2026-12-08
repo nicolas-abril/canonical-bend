@@ -133,18 +133,28 @@ export class Workspace {
       return { book, tlds, err: null, fail: null };
     } catch (e) {
       if (is_err(e)) {
-        // printing an error normalizes its terms, which can itself be too
-        // deep (a goal with Nat.pow(2n, 32n) in it)
-        let fail: string;
-        try {
-          fail = B.err_show(e);
-        } catch (x) {
-          if (!(x instanceof RangeError)) {
-            throw x;
-          }
-          fail = "Error: bend2 stops here, at a term too deep to print";
-        }
-        return { book, tlds, err: e, fail };
+        // printing an error normalizes its terms, which can be too deep (a
+        // hypothesis with Nat.pow(2n, 32n) in it, written out in successors
+        // until the stack ends) and costs a second and a gigabyte on the
+        // way: the text is made when it is read, which for most checks of a
+        // search is never
+        let fail: string | undefined;
+        return {
+          book, tlds, err: e,
+          get fail(): string {
+            if (fail === undefined) {
+              try {
+                fail = B.err_show(e);
+              } catch (x) {
+                if (!(x instanceof RangeError)) {
+                  throw x;
+                }
+                fail = "Error: bend2 stops here, at a term too deep to print";
+              }
+            }
+            return fail;
+          },
+        };
       }
       if (e instanceof RangeError) {
         return { book, tlds, err: null, fail: "bend2 ran out of stack checking the file" };
