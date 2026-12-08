@@ -48,7 +48,7 @@ holes filled. Says how each hole was filled, or why it was not.
                      (default $BEND2_DIR, then vendor/bend2)
   --engine PATH      the canonical-engine binary
                      (default $CANONICAL_ENGINE, then engine/target/release)
-  --threads N        Canonical's threads (default 4)
+  --threads N        Canonical's threads, per search (default 4)
   --max-mem MB       Canonical's memory, per search (default 2048)
   --ai               Canonical's learned heuristic (needs a GPU; slow to start)
 

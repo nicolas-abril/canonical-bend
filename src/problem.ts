@@ -32,6 +32,7 @@ export type Problem = {
   ihs: Map<string, IH>;
   gctrs: Map<string, Name>;   // the goal's constructors at the goal's type, by their names in the problem
   plain: IR.IRDecl | null;       // the problem with no side goals, when `decl` has some
+  bytes?: number;                // the size of `decl` as JSON, once asked
   sides: Map<string, string>;    // a symbol whose equation arguments are side goals, to the symbol it stands for
   binders: string[];             // the IR names of the goal's own binders
   notes: string[];

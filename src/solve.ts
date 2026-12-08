@@ -54,6 +54,12 @@ export type How = "evaluation" | "rewriting" | "search";
 // ran out with the search still going; every term in the search space was
 // tried; bend2 refused every term found; the hole has no goal; the goal is
 // outside what is translated; bend2 does not get to the hole.
+// bend2 checks the file in fewer seconds than this: a hole more costs little
+const QUICK = 0.01;
+
+// a problem of more bytes (as JSON) than this is not searched twice at once
+const LARGE = 4 << 20;
+
 export type Reason = "false" | "timeout" | "exhausted" | "refused" | "no goal" | "unsupported" | "unreached";
 
 export type Report = {
@@ -99,6 +105,8 @@ type State = {
   exhausted: boolean;
   // the search with no side goals found all it has
   plain_out: boolean;
+  // two engines side by side ran out of memory here: one from now on
+  lone: boolean;
   tried: number;
   refused: Set<string>;
   // candidates with side goals that are not proved yet, nor known to fail
@@ -175,6 +183,10 @@ export class Solver {
   private first: { spn: Err["spn"]; err: Err | null; books: Array<HoleInfo["book"] | undefined> } | null = null;
   // bend2 checks the file in under a tenth of a second
   private quick = false;
+  // above zero under a step whose hole waits with its matches (see solve)
+  private hold = 0;
+  // no step that leaves a hole is taken: the first part of the first pass
+  private bare = false;
   // bend2's book at the first hole visited, for every hole of its def
   private shared: { def: string; book: HoleInfo["book"] } | null = null;
 
@@ -306,7 +318,7 @@ export class Solver {
       }
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, plain_out: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, plain_out: false, lone: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -363,8 +375,13 @@ export class Solver {
     // without them is searched beside it, at the speed it always had: two
     // engines, their terms taken one at a time, the memory and the threads
     // shared out.
-    const both = problem.plain !== null && !st.plain_out;
-    const decls = both && problem.plain !== null ? [problem.plain, problem.decl] : [problem.decl];
+    // A problem too large for that (megabytes of definitions take the
+    // engine its whole memory to hold once) is searched without side goals
+    // only, by one engine, and so is one a pair ran out of memory on.
+    problem.bytes ??= JSON.stringify(problem.decl).length;
+    const lone = problem.plain !== null && (st.lone || problem.bytes > LARGE);
+    const both = problem.plain !== null && !st.plain_out && !lone;
+    const decls = problem.plain === null ? [problem.decl] : lone ? [problem.plain] : both ? [problem.plain, problem.decl] : [problem.decl];
     if (this.o.dump !== null) {
       fs.mkdirSync(this.o.dump, { recursive: true });
       for (const decl of decls) {
@@ -511,6 +528,9 @@ export class Solver {
     this.log("  search (" + slice.toFixed(2) + "s): " + (both ? show(runs[0]) + "; with side goals: " : "") + show(r));
     if (both && runs[0].done === "exhausted") {
       st.plain_out = true;
+    }
+    if (both && runs.some((x) => x.done === "memory")) {
+      st.lone = true;
     }
     if (st.solution === null && (r.done === "exhausted" || r.done === "error") && (st.pending.size === 0 || r.done === "error")) {
       // nothing more will come of this search, however long it runs
@@ -718,6 +738,7 @@ export class Solver {
     // (a step that closes the goal costs one check: those first)
     const steps = st.forward.filter((f) => f.hole === null).concat(st.forward.filter((f) => f.hole !== null));
     let stands = false;
+    let stood: { text: string; hole: number; cs: Site; fail: () => void } | null = null;
     let searched = false;
     let waiting = false;
     for (const f of steps) {
@@ -734,7 +755,7 @@ export class Solver {
       // where bend2 takes long over the file, the first round is the
       // hole's own search and its matches, as it was before there were
       // steps: every step is a hole more to check
-      if (f.hole !== null && !this.quick && slice > 0 && slice < 1) {
+      if (f.hole !== null && (this.bare || (!this.quick && slice > 0 && slice < 1))) {
         waiting = true;
         continue;
       }
@@ -764,7 +785,25 @@ export class Solver {
       if (is_stmt(cs)) {
         this.lives.set(cs.pre + "\u0000" + cs.post, st.live);
       }
-      const s = await this.solve(cs, depth, slice, sub || st.splits.length > 0);
+      // The matches under a step wait for this hole's own: a step opens
+      // fields, each one more variable to match on, and the proof by a
+      // match on a variable that was there before is found here first.
+      // (The hole a chain of steps starts at holds them back; it comes back
+      // to the chain below, once its own matches are tried.)
+      // Where a check is a few milliseconds nothing waits: the step first,
+      // and all that is under it.
+      const held = !led && !this.quick;
+      if (held) {
+        this.hold += 1;
+      }
+      let s: string | null;
+      try {
+        s = await this.solve(cs, depth, slice, sub || st.splits.length > 0);
+      } finally {
+        if (held) {
+          this.hold -= 1;
+        }
+      }
       if (s !== null) {
         const text = f.text.slice(0, f.hole) + s + f.text.slice(f.hole + TODO.length);
         if (await this.accept(site, st, text)) {
@@ -776,6 +815,7 @@ export class Solver {
         f.ok = false;
       } else {
         stands = true;
+        stood = { text: f.text, hole: f.hole, cs, fail: () => { f.ok = false; } };
         break;
       }
     }
@@ -814,7 +854,7 @@ export class Solver {
     }
     // (a hole between two steps leaves its matches to the hole at the end
     // of them, where the fields the steps opened are all in scope)
-    for (const sp of led && stands ? [] : st.splits) {
+    for (const sp of (led && stands) || this.hold > 0 ? [] : st.splits) {
       if (sp.ok === null) {
         sp.ok = await this.accept(site, st, sp.skel);
         this.log("  " + (sp.what ?? "match on " + sp.vars.map((i) => info.bnd[i]).join(", ")) + (sp.ok ? "" : ": bend2 refuses it"));
@@ -850,6 +890,20 @@ export class Solver {
           return text;
         }
         sp.ok = false;
+      }
+    }
+    // the step that stands again, its matches no longer held back
+    if (stood !== null && !led && !this.quick && this.hold === 0) {
+      const s = await this.solve(stood.cs, depth, slice, sub || st.splits.length > 0);
+      if (s !== null) {
+        const text = stood.text.slice(0, stood.hole) + s + stood.text.slice(stood.hole + TODO.length);
+        if (await this.accept(site, st, text)) {
+          st.solution = text;
+          return text;
+        }
+        stood.fail();
+      } else if ((await this.state(stood.cs)).dead) {
+        stood.fail();
       }
     }
     st.dead = !stands && !waiting && st.exhausted && st.splits.every((sp) => sp.ok === false) && (st.simp === null || st.simp.ok === false);
@@ -899,16 +953,28 @@ export class Solver {
       } else if (this.o.simp && per < 0.1) {
         // (and where a check is a few milliseconds, the steps on the
         // hypotheses are taken from the first round on: see solve)
-        this.quick = per < 0.02;
-        this.deadline = performance.now() + Math.min(1, this.o.timeout / 8) * 1000;
-        try {
-          term = await this.solve(site, 0, 0);
-        } catch (e) {
-          if (!(e instanceof TimeUp)) {
-            throw e;
+        this.quick = per < QUICK;
+        this.log("  bend2 checks the file in " + (per * 1000).toFixed(0) + " ms");
+        // Twice where a check is not that cheap: first with no step that
+        // leaves a hole (matches, {==} and rewriting alone, where most
+        // proofs by induction end, and every step is a hole more under
+        // every case), then with the steps.
+        for (const bare of this.quick ? [false] : [true, false]) {
+          if (term !== null || (!bare && !this.o.forward)) {
+            break;
           }
-        } finally {
-          this.deadline = start + this.o.timeout * 1000;
+          this.bare = bare;
+          this.deadline = Math.min(start + this.o.timeout * 1000, performance.now() + Math.min(1, this.o.timeout / 8) * 1000);
+          try {
+            term = await this.solve(site, 0, 0);
+          } catch (e) {
+            if (!(e instanceof TimeUp)) {
+              throw e;
+            }
+          } finally {
+            this.bare = false;
+            this.deadline = start + this.o.timeout * 1000;
+          }
         }
       }
       for (let slice = Math.min(0.25, this.o.timeout); term === null && cex === null; slice *= 4) {

@@ -109,7 +109,7 @@ link it from a directory of your `PATH` to call it from anywhere.
     --bend2 DIR        the bend2/ directory of a bendlang/bend checkout
     --engine PATH      the canonical-engine binary (default $CANONICAL_ENGINE,
                        then engine/target/release/canonical-engine)
-    --threads N        Canonical's threads (default 4)
+    --threads N        Canonical's threads, per search (default 4)
     --max-mem MB       Canonical's memory, per search (default 2048)
     --ai               Canonical's learned premise weighting (it comes in about
                        a second into a search; its effect was not measured here)
@@ -199,9 +199,10 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
    - a hypothesis `x == t` or `t == x` on a variable rewrites a goal that is
      not an equation (the ones that are go through rewriting, above).
 
-   The first step bend2 accepts is taken, and the hole it leaves is filled
-   like any other, more steps included. A linear hypothesis a step consumed
-   is gone for what follows.
+   A step that closes the goal is taken at once. One that leaves a hole
+   comes after the hole's own search (8); the hole it leaves is filled like
+   any other, more steps included. A linear hypothesis a step consumed is
+   gone for what follows.
 6. **Problem.** Goal, context and the definitions they reach become one
    Canonical problem (`src/translate.ts`, `src/problem.ts`):
    - a datatype is a type former and its constructors (with the datatype's
@@ -247,7 +248,12 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
      such an equation written out (`Equal.trans` with all its sides) is
      larger than the use of the lemma it is an argument of; so the candidate
      comes back as `cancel_right(a, b, n, ?TODO)`, and the hole is filled
-     after it, as any hole is: `{==}`, rewriting, a search of its own.
+     after it, as any hole is: `{==}`, rewriting, a search of its own. Each
+     such lemma is in the problem twice, and the engine makes about half the
+     steps a second on it; so the problem without side goals is searched
+     beside it, by a second engine, the threads and the memory shared
+     between the two. (A problem of megabytes, which takes the engine all
+     its memory to hold once, is searched without side goals only.)
 7. **Quantities.** Every binder of the problem carries bend2's quantity: `-`
    (erased), linear, or `+` (any number of uses). The engine counts as bend2's
    checker does: an argument for a `-` parameter is dead and nothing in it is
@@ -271,12 +277,18 @@ is filled too). `--json` gives the same per hole (`status`, `how`, `reason`,
    a def is first evaluated at small values of the variables in scope, as
    the def's statement is before anything: false at an instance its
    hypotheses admit, it has no proof, and neither the case nor the candidate
-   that led to it is searched. A first round runs no search at all: `{==}` and
-   rewriting, at the hole and under each match, for at most a second, which
-   is where most proofs by induction end. Then the strategies share the
-   hole's time by rounds of growing slices (0.25 s, 1 s, 4 s, ...), so a
-   quick proof by induction is not starved by a direct search that never
-   ends.
+   that led to it is searched. A first round runs no search at all: `{==}`,
+   rewriting and the steps on the hypotheses, at the hole and under each
+   match, for at most a second, which is where most proofs by induction end.
+   Then the strategies share the hole's time by rounds of growing slices
+   (0.25 s, 1 s, 4 s, ...), so a quick proof by induction is not starved by
+   a direct search that never ends. In each round a hole's own search comes
+   before its steps. Where bend2 takes 10 ms or more over the file, every
+   hole visited costs checks, and they are what the time goes to; so there
+   the order is the careful one: the first round without search runs once
+   with no step that leaves a hole and then with them, in the next round
+   those steps still wait, and the matches under a step are tried after the
+   hole's own matches.
 9. **Check.** Each term is printed as Bend 2 source and spliced in, and bend2
    checks the whole file. A term is kept when the file checks, or when bend2
    only stops at a comparison that a hole still open blocks. That is also how
@@ -368,38 +380,63 @@ axioms are functions, no classical axiom).
     bun suites/run.ts suites/nng/nng.bend --timeout 5
 
 runs every problem by itself, the other holes left open, the search held to
-the problem's premises as Lean's is. Measured on 2026-12-07, both tools on the
-same machine, Lean's at its own timeouts (`suites/nng/RESULTS.md` has every
-problem):
+the problem's premises as Lean's is. Measured on 2026-12-08, the two tools on
+machines of the same kind, Lean's at its own timeouts (`suites/nng/RESULTS.md`
+has every problem):
 
 | | Lean Canonical | canonical-bend, 5 s | canonical-bend, 30 s |
 |---|---|---|---|
-| the 62 Lean's file solves | 59 | 49 | 50 |
-| the 12 it leaves as `sorry` | | 4 | 4 |
-| time on the 47 both solve in 5 s: median | 0.017 s | 0.037 s | |
-| the same, mean | 0.13 s | 0.19 s | |
+| the 62 Lean's file solves | 59 | 62 | 62 |
+| the 12 it leaves as `sorry` | | 6 | 6 |
+| time on the 59 both solve in 5 s: median | 0.020 s | 0.036 s | |
+| the same, mean | 0.18 s | 0.22 s | |
 
-On what both solve, Lean's tactic is quicker on 30 problems and this tool on
-17. 33 of this tool's 53 proofs are rewriting alone, with no search (without
-rewriting it fills 40 of the 74). Two problems go the other way
-(`add_right_cancel`, `one_le_of_ne_zero`: no proof from Lean's tactic in its
-5 s here), and so do four that the Lean file leaves as `sorry`
-(`algorithm_2`, `one_pow`, `mul_pow`, `le_one`).
+On what both solve, Lean's tactic is quicker on 43 problems and this tool on
+16. 45 of this tool's 68 proofs need no step of the engine: `{==}`, rewriting
+and the steps on the hypotheses, at the hole or under a `match`. Each part
+taken away, at 5 s: 55 of the 74 without rewriting (`--no-simp`), 58 without
+the steps on the hypotheses (`--no-forward`), 67 without side goals
+(`--no-side-goals`). Three problems go the other way (`add_right_cancel`,
+`one_le_of_ne_zero`, `le_zero`: no proof from Lean's tactic in its 5 s here),
+and so do six that the Lean file leaves as `sorry` (`algorithm_2`, `one_pow`,
+`mul_pow`, `le_one`, `mul_right_eq_one`, `mul_ne_zero`). The six not filled
+(`add_sq`, `le_antisymm`, `le_total`, `le_two`, `le_mul_right`,
+`mul_left_cancel`) are `sorry` in the Lean file too.
 
 The two do not play the same game, though. Lean's tactic hands its search
 `simp`, and the Lean file states the problems on Lean's own `Nat`, whose
 library already holds many of them: 41 of its 59 proofs go through `simp`,
 with lemmas such as `Nat.add_assoc`, `Nat.succ_mul` and `Nat.pow_add`, and its
 proof of `mul_assoc` is `simp only [Nat.mul_assoc]`. Here `add`, `mul` and
-`pow` are new defs and nothing is known about them but the premises.
+`pow` are new defs and nothing is known about them but the premises (one
+more than Lean's for `le_trans`: Lean's `Nat.le` proves it with no
+arithmetic, here the two witnesses are added, so `add_assoc` is a premise).
 
-What Lean's tactic solves and this tool does not is mostly one thing its
-front end does and this one does not: it instantiates a constructor's type
-parameters from the goal before the search. Without that the search rebuilds
-`c => {b == add(a, c)}` by itself, and the engine does not leave `add(a, ?)`
-open in a term it built while it looks for the witness. That is every `≤`
-problem here (a datatype whose constructor states the equation itself gets
-its witness at once).
+### Beside Lean's front end
+
+The engine is the same. What Lean's tactic does around it, and what stands
+for it here:
+
+| Lean's `canonical` | here |
+|---|---|
+| a constructor's type parameters are read off the goal | the goal's constructors are given to the search with their parameters filled from the goal; one whose fields are equations that hold by `{==}` is tried before any search |
+| `destruct`: structures in the context are opened first | steps on the hypotheses (`src/forward.ts`): a hypothesis of a one-constructor type is opened, and so is the result of a recursive call |
+| constructor lemmas in the simp set (`reduceCtorEq`, `injEq`) | an equation between different constructors closes the goal; one between the same constructor gives the equations of its fields; one with a variable alone on a side is substituted |
+| `simp` inside the unifier, with the lemmas given | rewriting before the search, its proof written out (`src/simp.ts`), and side goals: an equation a lemma asks for is left as a hole and proved after the lemma is chosen (`{==}`, rewriting, steps, a search of its own). Not done: rewriting inside a type while two types are unified |
+| recursors as premises | `match`, the induction hypothesis a guarded recursive call; a `match` on the result of a recursive call |
+| `monomorphize`: instances of type classes | nothing to do: Bend has no type classes. Templates are used at the types the goal names |
+| `count`: several proofs; `refine`: the proof finished by hand in a view | not done: the first term bend2 accepts is written, and what is not found stays `?TODO` with the reason said |
+| `pi`, the `Canonical2` front end with a language model | not done |
+
+One thing here has no counterpart there: a statement is first evaluated at
+small values (`src/refute.ts`), the def's and each goal a step or a side goal
+leaves, and one that is false there gets no search.
+
+What Bend itself rules out: a proof cannot `match` after a statement (only a
+field of what was just opened), so a pair inside an expression hole stays
+closed (`le_total` needs that), and a linear hypothesis opened by a step is
+gone for the lemma that wanted it whole, which is why the hole's own search
+runs before its steps.
 
 The rest of upstream's results either needs Mathlib (sets, reals, groups,
 topology) or resynthesizes Lean's own prelude (universes, instances,
@@ -435,8 +472,12 @@ induction on `Nat` and `List`, holes inside a body, a `law`, programs from
 examples, a user datatype, a hole in an imported file, a variable used twice,
 a split on two variables, an absurd hypothesis, a false goal (not found),
 literals of every kind, a template, terms kept whole, a statement about
-machine words that needs more than the search finds (not found), and
-equations proved by rewriting alone. `bun run typecheck` (after `bun install`) type
+machine words that needs more than the search finds (not found), equations
+proved by rewriting alone, the steps on the hypotheses (`forward`: a clash
+of constructors, the fields of an equation, a witness read off the goal's
+constructor, a pair opened), and side goals (`side`: a lemma whose equation is
+proved after it, the cases of a recursive call, a constructor whose equation
+holds by `{==}`). `bun run typecheck` (after `bun install`) type
 checks `src/` against bend2's own types.
 
     bun tests/linear.ts
