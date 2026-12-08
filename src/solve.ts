@@ -370,7 +370,10 @@ export class Solver {
   }
 
   // One search of the hole as it stands, for `slice` seconds.
-  private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number): Promise<void> {
+  // (`round`: the slice of the round, where the search was given more: a
+  // search that ends before its time, at its count of candidates, is run
+  // again in the next round for the next ones)
+  private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number, round: number = slice): Promise<void> {
     this.tick();
     const stmt = is_stmt(site);
     // With side goals the problem has every lemma with an equation to prove
@@ -526,7 +529,7 @@ export class Solver {
     for (const x of runs) {
       this.steps += x.steps;
     }
-    st.tried = slice;
+    st.tried = round;
     st.skips = Math.max(st.skips, skips);
     this.log("  search (" + slice.toFixed(2) + "s): " + (both ? show(runs[0]) + "; with side goals: " : "") + show(r));
     if (both && runs[0].done === "exhausted") {
@@ -734,7 +737,7 @@ export class Solver {
     const search = async (alone: boolean): Promise<void> => {
       if (st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
         // with nothing else to try, the search may as well take all the time
-        await this.direct(site, st, info, st.problem, alone && (st.splits ?? []).length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice);
+        await this.direct(site, st, info, st.problem, alone && (st.splits ?? []).length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice, slice);
       }
     };
     const led = this.forwarded.has(key);

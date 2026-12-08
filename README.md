@@ -388,13 +388,13 @@ has every problem):
 |---|---|---|---|
 | the 62 Lean's file solves | 59 | 62 | 62 |
 | the 12 it leaves as `sorry` | | 6 | 6 |
-| time on the 59 both solve in 5 s: median | 0.020 s | 0.036 s | |
-| the same, mean | 0.18 s | 0.22 s | |
+| time on the 59 both solve in 5 s: median | 0.020 s | 0.052 s | |
+| the same, mean | 0.18 s | 0.27 s | |
 
-On what both solve, Lean's tactic is quicker on 43 problems and this tool on
-16. 45 of this tool's 68 proofs need no step of the engine: `{==}`, rewriting
+On what both solve, Lean's tactic is quicker on 42 problems and this tool on
+17. 45 of this tool's 68 proofs need no step of the engine: `{==}`, rewriting
 and the steps on the hypotheses, at the hole or under a `match`. Each part
-taken away, at 5 s: 55 of the 74 without rewriting (`--no-simp`), 58 without
+taken away, at 5 s: 54 of the 74 without rewriting (`--no-simp`), 58 without
 the steps on the hypotheses (`--no-forward`), 67 without side goals
 (`--no-side-goals`). Three problems go the other way (`add_right_cancel`,
 `one_le_of_ne_zero`, `le_zero`: no proof from Lean's tactic in its 5 s here),
