@@ -195,6 +195,19 @@ await cli("cli_refine_long_file", ["refine.bend", "--hole", "add_zero", "--split
   fs.writeFileSync(f, fs.readFileSync(f, "utf8").replace("def add_zero(", filler + "def add_zero("));
   fs.writeFileSync(path.join(d, "long.replies.json"), JSON.stringify(["```bend\nmatch x:\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```"]));
 });
+// --refine-alone: no search, before the model or on the holes of its term,
+// so a term with holes goes back and a whole one is kept
+await cli("cli_refine_alone", ["refine.bend", "--hole", "add_zero", "--timeout", "2", "--refine-alone", "--json", "--dry-run"], (d, out, code) => {
+  const h = JSON.parse(out).holes[0];
+  return code !== 0 || h.status !== "filled" || h.how !== "refinement" ? "exit " + String(code) + ", the hole: " + String(h.status)
+    : h.asks !== 2 ? "answers: " + String(h.asks)
+    : h.searches !== 0 ? "searches: " + String(h.searches) : null;
+}, { CANONICAL_BEND_REPLIES: "DIR/alone.replies.json" }, (d) => {
+  fs.writeFileSync(path.join(d, "alone.replies.json"), JSON.stringify([
+    "```bend\nmatch x:\n  case 0n:\n    ?TODO\n  case 1n+p:\n    ?TODO\n```",
+    "```bend\nmatch x:\n  case 0n:\n    {==}\n  case 1n+p:\n    Equal.cong(Nat, Nat, y => 1n+y, add(p, 0n), p, add_zero(p))\n```",
+  ]));
+});
 // without --refine nothing is asked, and --partial alone is refused
 await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");

@@ -123,6 +123,9 @@ link it from a directory of your `PATH` to call it from anywhere.
     --refine-model ID  the model (default claude-opus-5-5)
     --refine-via HOW   api: the Anthropic API; claude: the claude command of
                        Claude Code (default: api if a key is set, else claude)
+    --refine-alone     --refine with no search at all: the hole goes to the
+                       model as it is, and its term has to be whole (for
+                       measuring what the search adds)
     --partial          with --refine: a hole still not filled is replaced by
                        the best partial proof bend2 accepts, its open steps
                        left as ?TODO

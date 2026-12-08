@@ -54,6 +54,9 @@ holes filled. Says how each hole was filled, or why it was not.
                      finds (ANTHROPIC_API_KEY, or \`ant auth login\`); claude:
                      the claude command of Claude Code, with its login
                      (default: api if a key is set, else claude if installed)
+  --refine-alone     --refine with no search at all: the hole goes to the model
+                     as it is, and its term has to be whole. For measuring
+                     what the search adds
   --partial          with --refine: a hole that is still not filled is
                      replaced by the best partial proof bend2 accepts, its
                      open steps left as ?TODO
@@ -77,7 +80,7 @@ type Args = {
   deps: boolean;
   out: string | null;
   json: boolean;
-  refine: { on: boolean; rounds: number; model: string; via: Via };
+  refine: { on: boolean; rounds: number; model: string; via: Via; alone: boolean };
   partial: boolean;
   bend2: string | undefined;
   engine: string | undefined;
@@ -91,7 +94,7 @@ class Misuse {
 function args_parse(argv: string[]): Args {
   const a: Args = {
     file: "", holes: [], dry: false, deps: true, out: null, json: false, bend2: undefined, engine: undefined,
-    refine: { on: false, rounds: 3, model: MODEL, via: "auto" }, partial: false,
+    refine: { on: false, rounds: 3, model: MODEL, via: "auto", alone: false }, partial: false,
     solve: {
       premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
@@ -134,6 +137,7 @@ function args_parse(argv: string[]): Args {
       case "--out": a.out = value(); a.deps = false; break;
       case "--json": a.json = true; break;
       case "--refine": a.refine.on = true; break;
+      case "--refine-alone": a.refine.on = true; a.refine.alone = true; break;
       case "--refine-rounds": a.refine.rounds = number(1, true); break;
       case "--refine-model": a.refine.model = value(); break;
       case "--refine-via": {
@@ -327,7 +331,7 @@ async function main(): Promise<number> {
   };
   const o: SolveOptions = {
     ...rest, engine: { bin: engine_path(a.engine), threads, max_mem, ai },
-    refine: a.refine.on ? { model: model_open(a.refine.via, a.refine.model, log), rounds: a.refine.rounds, down: null } : null,
+    refine: a.refine.on ? { model: model_open(a.refine.via, a.refine.model, log), rounds: a.refine.rounds, alone: a.refine.alone, down: null } : null,
   };
 
   const ws = await Workspace.open(a.file);

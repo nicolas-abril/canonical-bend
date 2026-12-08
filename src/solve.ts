@@ -50,6 +50,7 @@ export type SolveOptions = Options & {
 export type Refine = {
   model: Model;
   rounds: number;        // answers asked of the model, per hole
+  alone: boolean;        // no search at all, before the model or on the holes of its terms (--refine-alone)
   down: string | null;   // why the model can no longer be asked, once it cannot
 };
 
@@ -1123,7 +1124,20 @@ export class Solver {
         const off = holes[i] + delta;
         const cs: Site = { pre: site.pre + term.slice(0, off), post: term.slice(off + TODO.length) + site.post };
         const seconds = Math.max(0.5, (end - performance.now()) / 1000 / (holes.length - i));
-        const s = await this.sub(cs, seconds);
+        let s: string | null = null;
+        if (!rf.alone) {
+          s = await this.sub(cs, seconds);
+        } else {
+          // (the goal there, for the model, and nothing else)
+          this.deadline = performance.now() + 60_000;
+          try {
+            await this.state(cs);
+          } catch (e) {
+            if (!(e instanceof TimeUp)) {
+              throw e;
+            }
+          }
+        }
         if (s !== null) {
           term = term.slice(0, off) + s + term.slice(off + TODO.length);
           delta += s.length - TODO.length;
@@ -1140,7 +1154,9 @@ export class Solver {
           continue;
         }
         const words = this.words(cst.probe.info, is_stmt(cs));
-        if (cst.dead && refute_goal(cst.probe.info)) {
+        if (rf.alone) {
+          open.push({ hole: words, why: "No search is run in this run: this step is yours to write." });
+        } else if (cst.dead && refute_goal(cst.probe.info)) {
           dead = true;
           open.push({ hole: words, why: "This goal is false at an instance of the variables in scope: nothing proves it, so the step that led here has to change." });
         } else if (cst.dead) {
@@ -1166,7 +1182,7 @@ export class Solver {
       if (!dead && (best === null || open.length <= best.open)) {
         best = { text: term, open: open.length };
       }
-      ask = ask_open(flat(term), holes.length, open);
+      ask = ask_open(flat(term), holes.length, open, rf.alone);
     }
     return none(left(), asks, best?.text ?? null);
   }
@@ -1186,8 +1202,11 @@ export class Solver {
       const st0 = await this.state(site);
       const per = (performance.now() - start) / 3000;
       // A statement that is false at an instance has no proof: no search.
-      cex = st0.probe.ok ? refute(st0.probe.info) : null;
-      if (cex !== null && st0.probe.ok) {
+      const alone = this.o.refine !== null && this.o.refine.alone;
+      cex = st0.probe.ok && !alone ? refute(st0.probe.info) : null;
+      if (alone) {
+        // the hole goes to the model as it is
+      } else if (cex !== null && st0.probe.ok) {
         // and no later hole is filled with it
         this.o.avoid.add(st0.probe.info.def);
         this.log("  " + cex);
@@ -1218,7 +1237,7 @@ export class Solver {
           }
         }
       }
-      for (let slice = Math.min(0.25, this.o.timeout); term === null && cex === null; slice *= 4) {
+      for (let slice = Math.min(0.25, this.o.timeout); term === null && cex === null && !alone; slice *= 4) {
         term = await this.solve(site, 0, Math.min(slice, this.o.timeout));
         if ((await this.state(site)).dead || slice >= this.o.timeout) {
           break;
@@ -1258,6 +1277,8 @@ export class Solver {
     } else if (this.candidates > 0 && this.refusals === this.candidates) {
       // refused: bend2 took none of the terms found, not even for one case
       verdict = ["refused", "refused", this.last_refusal];
+    } else if (this.o.refine !== null && this.o.refine.alone) {
+      verdict = ["not found", "unreached", "no search was run (--refine-alone)"];
     } else if (st.problem instanceof Unsupported && this.searches === 0) {
       verdict = ["unsupported", "unsupported", "the goal has " + st.problem.why];
     } else {
@@ -1271,7 +1292,8 @@ export class Solver {
     let note: string | null = null;
     let partial: string | null = null;
     if (term === null && this.o.refine !== null && st !== undefined && st.probe.ok && cex === null) {
-      const why = verdict[1] === "exhausted" ? "it tried every term it can build there, and none has the goal's type"
+      const why = this.o.refine.alone ? "it is not run in this run, and no `?TODO` of your answer is filled by it either, so answer with a whole proof, with no hole left"
+        : verdict[1] === "exhausted" ? "it tried every term it can build there, and none has the goal's type"
         : verdict[1] === "refused" ? "bend2 refused every term it found"
           : verdict[1] === "unsupported" ? "it was not run, since " + String(verdict[2]) + ", which it does not read"
             : "it ran for " + String(this.o.timeout) + "s and found no term";

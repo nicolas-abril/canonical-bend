@@ -233,15 +233,18 @@ export type Open = { hole: HoleWords | null; why: string };
 // bend2 took the answer and the search left some of its holes open: the
 // proof as it stands, with what the search filled written in, and each open
 // hole as bend2 states it.
-export function ask_open(text: string, holes: number, open: Open[]): string {
-  let out = "bend2 accepts that term. The search filled " + String(holes - open.length) + " of its " + String(holes) + " hole" + (holes === 1 ? "" : "s")
-    + ". The proof as it stands, with what the search found written in:\n\n```bend\n" + text + "\n```\n\n"
+// (`alone`: no search was run on them, and none will be)
+export function ask_open(text: string, holes: number, open: Open[], alone: boolean): string {
+  let out = (alone ? "bend2 accepts that term, but it has " + String(holes) + " hole" + (holes === 1 ? "" : "s") + ", and nothing fills a hole in this run. The term"
+    : "bend2 accepts that term. The search filled " + String(holes - open.length) + " of its " + String(holes) + " hole" + (holes === 1 ? "" : "s")
+      + ". The proof as it stands, with what the search found written in") + ":\n\n```bend\n" + text + "\n```\n\n"
     + (open.length === 1 ? "The hole still open" : "The " + String(open.length) + " holes still open, in order") + ":\n\n";
   open.forEach((o, i) => {
     out += "Open hole " + String(i + 1) + ". " + (o.hole === null ? "" : "Here " + hole_show(o.hole) + "\n\n") + o.why + "\n\n";
   });
-  out += "Answer with a term for the whole of `" + HOLE + "` again, in one fenced block: keep what stands and write the next steps of the open holes"
-    + " (smaller steps, each with its own `" + TODO + "`), or take another route where a goal cannot be proved.";
+  out += "Answer with a term for the whole of `" + HOLE + "` again, in one fenced block: keep what stands and "
+    + (alone ? "write a term in place of each hole, with no `" + TODO + "` left" : "write the next steps of the open holes (smaller steps, each with its own `" + TODO + "`)")
+    + ", or take another route where a goal cannot be proved.";
   return out;
 }
 
