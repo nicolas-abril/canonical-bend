@@ -673,6 +673,45 @@ topology) or resynthesizes Lean's own prelude (universes, instances,
 `Decidable`); a few items of the latter have a Bend twin, the files as they
 stand do not.
 
+## On DTTBench
+
+[DTTBench](https://github.com/chasenorman/DTTBench) is the benchmark of
+Canonical's authors: 31 type inhabitation problems from Lean's standard
+library and Mathlib (equality, order, logic, the closures of a relation,
+Cantor's theorem), each one closed type whose answer is a term with a lambda
+in it that no first-order prover writes, most often the motive of a
+recursor. `suites/dttbench/dttbench.bend` states them in Bend 2.
+
+    bun suites/run.ts suites/dttbench/dttbench.bend --timeout 10
+
+Measured on 2026-12-09, one run: 27 of the 31 are filled within 10 s (median
+0.07 s), 28 within 60 s; `suites/dttbench/RESULTS.md` has every problem. The
+suite's authors publish no table to set beside it, and it was not run with
+the Lean tactic here.
+
+The port is not a transcription, and the file's header says why. In Lean a
+problem takes its inductive type, constructors and recursor as hypotheses.
+A Bend 2 def uses a parameter that is a function once, so here they are
+declarations of the file: a type former is a datatype with no constructor,
+and a constructor or a recursor is a def with the hypothesis's type and no
+content, a recursion on an argument of a type that has no value. bend2
+takes such a def as total, never unfolds it, and lets it be called any
+number of times. The search is run with no match (a match on that argument
+would prove anything), which is the benchmark's own rule: the answer is a
+term.
+
+What the suite found:
+
+- **A bug in Canonical's output**, in the code this tool shares with the
+  Lean tactic. A lambda's binders that are already in scope were renamed
+  one at a time, so `x => x1 => r(x, x1)` under an `x` was printed
+  `x1 => x1 => r(x1, x1)`. Ten of the 31 problems were found by the search
+  and refused by bend2 for it. It is fixed in the engine's fork.
+- **A lambda's binder is used once.** `powerset_mono` needs one twice. Bend
+  writes that `+a => ..` when the binder's type is data; the tool gives the
+  search every lambda binder for one use, and does not write the `+`.
+- `Eq_congr` and `EqvGen_mono` run out of time.
+
 ## What Canonical sees
 
 In full: datatypes with parameters and their constructors (`Nat`, `Bool`,
@@ -731,7 +770,7 @@ without counting must be found again.
 The search engine is **Canonical** by **Chase Norman** (MIT):
 [chasenorman/Canonical](https://github.com/chasenorman/Canonical), built from
 the fork [nicolas-abril/Canonical](https://github.com/nicolas-abril/Canonical)
-(branch `linearity`: upstream plus the quantities patch) at the commit pinned
+(branch `linearity`: upstream plus the quantities patch and a fix to the names of printed binders) at the commit pinned
 in `engine/Cargo.toml`. **Bend 2** is
 [bendlang/bend](https://github.com/bendlang/bend) (Apache-2.0), fetched at the
 commit in `vendor/bend2.rev` and not redistributed here. This repository is

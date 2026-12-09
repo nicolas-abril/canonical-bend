@@ -5,7 +5,8 @@
 // its type). A def's premises are read from the `# premises:` comment above
 // it and given with --only-premises, as upstream's `canonical [a, b]` does;
 // --all-premises lets the search use every def above the hole instead. ARGS
-// go to canonical-bend as they are (with --refine among them a problem is
+// go to canonical-bend as they are, after the ones a line `# args:` of the
+// suite names (with --refine among them a problem is
 // given the time the model's answers take).
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -67,6 +68,8 @@ function problems(text: string): Problem[] {
 }
 
 const root = path.dirname(import.meta.dir);
+// a suite may name the flags it is to be run with: a line `# args: ...`
+const own = (/^# args:(.*)$/m.exec(fs.readFileSync(file, "utf8"))?.[1] ?? "").trim().split(/\s+/).filter((x) => x !== "");
 const todo = problems(fs.readFileSync(file, "utf8")).filter((p) => only.length === 0 || only.includes(p.name));
 const results: Result[] = [];
 for (const p of todo) {
@@ -78,7 +81,7 @@ for (const p of todo) {
     args.push("--premise", x);
   }
   const t0 = Date.now();
-  const run = child.spawnSync(process.execPath, args.concat(rest), { encoding: "utf8", timeout: (timeout * 2 + 30 + (rest.includes("--refine") ? 3600 : 0)) * 1000, maxBuffer: 1 << 26 });
+  const run = child.spawnSync(process.execPath, args.concat(own, rest), { encoding: "utf8", timeout: (timeout * 2 + 30 + (rest.includes("--refine") ? 3600 : 0)) * 1000, maxBuffer: 1 << 26 });
   const wall = (Date.now() - t0) / 1000;
   let hole: Record<string, unknown> = { status: "crash" };
   try {
@@ -91,7 +94,7 @@ for (const p of todo) {
     seconds: Number(hole.seconds ?? wall), wall,
     candidates: Number(hole.candidates ?? 0), steps: Number(hole.steps ?? 0), term: typeof hole.term === "string" ? hole.term : null };
   results.push(r);
-  console.log(r.name.padEnd(22) + r.status.padEnd(12) + r.seconds.toFixed(2).padStart(7) + "s   "
+  console.log(r.name.padEnd(26) + r.status.padEnd(12) + r.seconds.toFixed(2).padStart(7) + "s   "
     + (r.asks === 0 ? "" : "model: " + String(r.asks) + (r.asks === 1 ? " answer   " : " answers   ")) + "lean: " + r.lean);
 }
 

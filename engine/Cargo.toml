@@ -1,17 +1,18 @@
 [package]
 name = "canonical-engine"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Runs Canonical (Chase Norman's type inhabitation solver) on a problem in its JSON IR and streams the terms it finds"
 license = "MIT"
 
-# Canonical (chasenorman/Canonical) at upstream commit 620f35c, plus one patch:
-# quantities, so that the search counts uses (branch `linearity` of the fork).
+# Canonical (chasenorman/Canonical) at upstream commit 620f35c, plus two patches:
+# quantities, so that the search counts uses, and binders renamed apart in the
+# terms it prints (branch `linearity` of the fork).
 # Its crates set no global allocator with default features off; this binary
 # brings its own (alloc.rs).
 [dependencies]
-canonical-core = { git = "https://github.com/nicolas-abril/Canonical", rev = "f0d3ec57daba330c2cd7cb15d3e3851ffb86029a", default-features = false }
-canonical-compat = { git = "https://github.com/nicolas-abril/Canonical", rev = "f0d3ec57daba330c2cd7cb15d3e3851ffb86029a", default-features = false }
+canonical-core = { git = "https://github.com/nicolas-abril/Canonical", rev = "225a35e5cb30e91f4fe60cfbc1e56dc476d1dfe3", default-features = false }
+canonical-compat = { git = "https://github.com/nicolas-abril/Canonical", rev = "225a35e5cb30e91f4fe60cfbc1e56dc476d1dfe3", default-features = false }
 serde = "1.0"
 serde_json = { version = "1.0", features = ["unbounded_depth"] }
 rayon = "1.10.0"
