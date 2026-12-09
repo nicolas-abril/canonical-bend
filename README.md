@@ -787,7 +787,9 @@ proved by rewriting alone, the steps on the hypotheses (`forward`: a clash
 of constructors, the fields of an equation, a witness read off the goal's
 constructor, a pair opened), and side goals (`side`: a lemma whose equation is
 proved after it, the cases of a recursive call, a constructor whose equation
-holds by `{==}`). `--refine` is run with the model's answers read from a
+holds by `{==}`), and assumptions that take a token (`world`: the token
+applied for the search, a lambda's variable written `+x`, binders renamed
+apart, the goal's own premises searched first). `--refine` is run with the model's answers read from a
 file (`tests/cases/refine.replies.json`, named by `$CANONICAL_BEND_REPLIES`;
 two more cases write theirs: a term long enough that the `--json` report
 does not fit a pipe, and a file long enough to be given in part):
@@ -803,8 +805,9 @@ checks the engine's counting of uses against bend2's, on the holes of
 erased constructor field, a rewrite, recursive calls). Each hole has an
 example no term satisfies, so bend2 judges every term found. Searched without
 counting, about a third of the terms are refused by bend2 for their uses;
-with counting none must be, and every term bend2 judged on other grounds
-without counting must be found again.
+with counting none must be (a lambda's variable used twice aside, which is
+written again as `+x`), and the terms bend2 judged on other grounds without
+counting must be found again.
 
 ## Credit and license
 

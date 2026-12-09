@@ -508,6 +508,12 @@ export class Solver {
         return true;
       }
       st.refused.add(text);
+      const said = (): void => {
+        if (this.o.verbose) {
+          this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
+        }
+      };
+      said();
       // a lambda's variable used twice: bend2 wants the lambda marked
       if ((this.last_refusal ?? "").includes("(consumed more than once)")) {
         const marked = solution_show(problem, info, st.taken, term, stmt, true);
@@ -518,12 +524,10 @@ export class Solver {
             return true;
           }
           st.refused.add(marked);
+          said();
         }
       }
       this.refusals += 1;
-      if (this.o.verbose) {
-        this.log("      refused: " + (this.last_refusal ?? "").split("\n").slice(1, 3).map((l) => l.replace(/^- /, "").replace(/\s+/g, " ")).join("; "));
-      }
       return checked >= this.o.count || this.remaining() <= 0;
     };
     const eo: EngineOptions = {
