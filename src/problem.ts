@@ -11,6 +11,7 @@ import { mentions } from "./forward.ts";
 import { TODO, sub_vars, visible, type HoleInfo } from "./holes.ts";
 import * as IR from "./ir.ts";
 import { EQ, MIN, PI, QUANT, QUAS, REFL, RW, TYPE, Translator, Unsupported, quantity, scope_nil, type Scope } from "./translate.ts";
+import { unnamed, untoken } from "./trim.ts";
 
 export type Options = {
   premises: string[];       // --premise
@@ -35,6 +36,8 @@ export type Problem = {
   bytes?: number;                // the size of `decl` as JSON, once asked
   sides: Map<string, string>;    // a symbol whose equation arguments are side goals, to the symbol it stands for
   binders: string[];             // the IR names of the goal's own binders
+  forced: Map<string, number[]>; // a def given with the token applied: the positions the search does not write
+  token: number | null;          // the token's context index, when `forced` has defs
   notes: string[];
 };
 
@@ -310,8 +313,87 @@ export function problem_build(info: HoleInfo, opts: Options, live: boolean, spen
       lets = lets.concat(side_specials(tr.linear), more);
     }
   }
-  const decl = IR.decl("goal", { params: params.concat(goal.params), lets, spine: goal.spine });
-  return { decl, plain: sides.size > 0 ? IR.decl("goal", bare) : null, tr, locals, ihs, gctrs, sides, binders: goal.params.map((p) => p.name), notes: notes.concat(tr.notes) };
+  let full: IR.IRExpr = { params: params.concat(goal.params), lets, spine: goal.spine };
+  let plain: IR.IRExpr | null = sides.size > 0 ? bare : null;
+
+  // the token: the one hypothesis of a datatype with no values (trim.ts)
+  let forced = new Map<string, number[]>();
+  let token: number | null = null;
+  const tok = token_find(info, tr, sc);
+  if (tok !== null) {
+    const defs = new Set<string>();
+    for (const g of tr.globals.values()) {
+      if (g.kind === "def") {
+        defs.add(g.name);
+      }
+    }
+    for (const [v, g] of sides) {
+      if (defs.has(g)) {
+        defs.add(v);
+      }
+    }
+    const a = untoken(full, tok.name, tok.adt, defs, tok.ctrs);
+    const b = plain === null ? null : untoken(plain, tok.name, tok.adt, defs, tok.ctrs);
+    if (a !== null && (plain === null || b !== null)) {
+      full = a.typ;
+      plain = b === null ? null : b.typ;
+      forced = a.forced;
+      token = tok.i;
+    }
+  }
+
+  // the symbols nothing names
+  const eqs = [EQ, REFL, RW].concat(EQUALS.filter((k) => !opts.premises.some((p) => premise_key(info, p) === k)).map((k) => tr.globals.get("@" + k)?.name ?? "@" + k));
+  const trim = (t: IR.IRExpr): IR.IRExpr => unnamed(unnamed(t, eqs), [QUANT, MIN, ...QUAS]);
+  const decl = IR.decl("goal", trim(full));
+  return { decl, plain: plain === null ? null : IR.decl("goal", trim(plain)), tr, locals, ihs, gctrs, sides, binders: goal.params.map((p) => p.name), forced, token, notes: notes.concat(tr.notes) };
+}
+
+// The token of the context: a visible hypothesis, usable any number of
+// times, of a datatype with no parameters and no values (every constructor
+// takes one of its own), when it is the only hypothesis of that type.
+function token_find(info: HoleInfo, tr: Translator, sc: Scope): { i: number; name: string; adt: string; ctrs: Set<string> } | null {
+  const book = info.book;
+  let out: { i: number; name: string; adt: string; ctrs: Set<string> } | null = null;
+  const seen = new Map<Name, number>();
+  for (const [i, a] of info.vars) {
+    let T: HTerm;
+    try {
+      T = B.term_force(B.term_wnf(book, a.T));
+    } catch {
+      continue;
+    }
+    if (T.$ !== "ADT" || T.x.length !== 0) {
+      continue;
+    }
+    const key = T.k;
+    seen.set(key, (seen.get(key) ?? 0) + 1);
+    const adt = book.tlds[key];
+    if (adt === undefined || adt.$ !== "ADT" || adt.n !== 0 || !visible(info, i) || (tr.linear && a.q.$ !== "Many")) {
+      continue;
+    }
+    const own = (t: HTerm): boolean => {
+      const s = B.term_force(B.term_wnf(book, t));
+      return s.$ === "ADT" && s.k === key;
+    };
+    const barren = adt.c.every((c) => B.tele_unbind(book, c.T).doms.some((d) => d[0].$ !== "None" && own(d[2])));
+    const g = [...tr.globals.values()].find((x) => x.kind === "adt" && x.key === key);
+    if (!barren || g === undefined || out !== null) {
+      continue;
+    }
+    const ctrs = new Set<string>();
+    for (const x of tr.globals.values()) {
+      if (x.kind === "ctr" && adt.c.some((c) => c.k === x.key)) {
+        ctrs.add(x.name);
+      }
+    }
+    out = { i, name: (sc.vars.get(i) as { name: string }).name, adt: g.name, ctrs };
+  }
+  if (out === null) {
+    return null;
+  }
+  const T = B.term_force(B.term_wnf(book, (info.vars.find(([i]) => i === out!.i) as [number, { T: HTerm }])[1].T));
+  return T.$ === "ADT" && seen.get(T.k) === 1 ? out : null;
 }
 
 // Printing
@@ -339,7 +421,23 @@ export function names_taken(info: HoleInfo): Set<string> {
 // A term Canonical found, as Bend source for the hole: a statement when
 // `stmt`, else an expression that can stand anywhere. Null when the term has
 // no spelling at the hole.
-export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, term: IR.IRSpine, stmt: boolean): string | null {
+// `plus`: a lambda whose variable the term names more than once is written
+// `+x => ..` (bend2 takes that for a variable of data).
+export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, term: IR.IRSpine, stmt: boolean, plus: boolean = false): string | null {
+  const count = (t: unknown, i: number): number => {
+    if (typeof t !== "object" || t === null) {
+      return 0;
+    }
+    const o = t as Record<string, unknown>;
+    if (o.$ === "Var" && o.i === i) {
+      return 1;
+    }
+    let n = 0;
+    for (const v of Array.isArray(t) ? t : Object.values(o)) {
+      n += count(v, i);
+    }
+    return n;
+  };
   const fresh = (base: string, bnd: Name[]): string => {
     const b = /^[A-Za-z][A-Za-z0-9_]*$/.test(base) ? base : "x";
     let name = b;
@@ -365,7 +463,7 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
       bnd2.push(b.k);
       ks.push(b);
     }
-    return ks.reduceRight((f, b) => lt({ $: "Lam", k: b.k, i: b.i, f }), go(e.spine, env2, bnd2));
+    return ks.reduceRight((f, b) => lt(plus && count(f, b.i) > 1 ? { $: "Lam", k: b.k, i: b.i, f, q: B.Many() } : { $: "Lam", k: b.k, i: b.i, f }), go(e.spine, env2, bnd2));
   };
 
   const app = (f: LTerm, xs: LTerm[]): LTerm => xs.reduce((g, x) => lt({ $: "App", f: g, x }), f);
@@ -397,7 +495,14 @@ export function solution_show(p: Problem, info: HoleInfo, taken: Set<string>, te
     const g = p.tr.globals.get(s.head);
     if (g !== undefined) {
       switch (g.kind) {
-        case "def": return app(lt({ $: "Ref", k: g.key }), args());
+        case "def": {
+          // the token goes back where the def takes it
+          const xs = args();
+          for (const j of p.token === null ? [] : p.forced.get(s.head) ?? []) {
+            xs.splice(j, 0, lt({ $: "Var", k: info.bnd[p.token as number], i: p.token as number }));
+          }
+          return app(lt({ $: "Ref", k: g.key }), xs);
+        }
         case "adt": return lt({ $: "ADT", k: g.key, x: args(), r: [] });
         case "ctr": return lt({ $: "Ctr", k: g.key, x: args().slice(g.np) });
       }

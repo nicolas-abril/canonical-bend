@@ -208,6 +208,20 @@ await cli("cli_refine_alone", ["refine.bend", "--hole", "add_zero", "--timeout",
     "```bend\nmatch x:\n  case 0n:\n    {==}\n  case 1n+p:\n    Equal.cong(Nat, Nat, y => 1n+y, add(p, 0n), p, add_zero(p))\n```",
   ]));
 });
+// world.bend: assumptions that take a token. The search is given them with
+// the token applied and with no equality (trim.ts), a lambda's variable used
+// twice is written +x, and two binders renamed at once keep two names
+await cli("cli_world", ["world.bend", "--only-premises", "--premise", "Rel_one", "--premise", "Rel_tail", "--premise", "Rel_rec", "--premise", "mk",
+  "--split-depth", "0", "--timeout", "5", "--json", "--dry-run"], (d, out, code) => {
+  const hs = JSON.parse(out).holes as Array<{ def: string; status: string; steps: number; term: string | null }>;
+  const h = (n: string) => hs.find((x) => x.def === n);
+  const [t, w, n] = [h("rel_trans"), h("twice"), h("named")];
+  return code !== 0 || hs.some((x) => x.status !== "filled") ? "exit " + String(code) + ": " + hs.map((x) => x.def + " " + x.status).join(", ")
+    : t === undefined || !(t.term ?? "").startsWith("Rel_rec(w, A, ") ? "rel_trans: " + String(t?.term)
+    : t.steps > 20000 ? "rel_trans took " + String(t.steps) + " steps"
+    : w?.term !== "k(+x => f(x, x))" ? "twice: " + String(w?.term)
+    : n?.term !== "mk(w, A, x1 => x11 => r(x1, x11))" ? "named: " + String(n?.term) : null;
+});
 // without --refine nothing is asked, and --partial alone is refused
 await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");

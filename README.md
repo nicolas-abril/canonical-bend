@@ -138,8 +138,9 @@ link it from a directory of your `PATH` to call it from anywhere.
                        then engine/target/release/canonical-engine)
     --threads N        Canonical's threads, per search (default 4)
     --max-mem MB       Canonical's memory, per search (default 2048)
-    --ai               Canonical's learned premise weighting (it comes in about
-                       a second into a search; its effect was not measured here)
+    --no-ai            without Canonical's learned premise weighting (on by
+                       default, as in the Lean tactic; it comes in about a
+                       second into a search)
 
 A file is written after each of its holes is filled, so a run that is stopped
 keeps what it had found; a file that someone else changed in the meantime is
@@ -684,59 +685,51 @@ recursor. `suites/dttbench/dttbench.bend` states them in Bend 2.
 
     bun suites/run.ts suites/dttbench/dttbench.bend --timeout 10
 
-Measured on 2026-12-09, one run: 27 of the 31 are filled within 10 s (median
-0.07 s), 28 within 60 s; `suites/dttbench/RESULTS.md` has every problem.
-
-The Lean tactic fills all 31. Run here on the same machine (CanonicalLean
-v4.34.0, `canonical 10` in place of the Lean files' `canonical_min`, each
-term put back in the file and checked by Lean): every problem returns
-within 1.1 s of search, all but two within 0.1 s. So on this suite the tool
-is behind the tactic it is built on: four problems short, and seconds where
-Lean takes none on `Relation_TransGen_trans`, `ReflTransGen_head` and
-`TransGen_lift`.
-
-The engine is not the reason: given the problem the Lean tactic exports, it
-takes 573 steps on `Relation_TransGen_trans`; given this tool's, 2.1
-million. Two things this side adds make the difference, measured by taking
-each out of the problem sent:
-
-- the argument `w` that every hypothesis takes in this port (below): without
-  it, 18,652 steps;
-- Bend's equality, its rewrite and the three `Equal` lemmas, which the tool
-  gives the search for every hole, also one that names no equality: without
-  them too, 497 steps.
-
-With both out, 29 of the 31 are found, each within 0.7 s. The two left are
-`powerset_mono` (below) and `Eq_congr`, which this engine does not find from
-Lean's own export either.
+Measured on 2026-12-09, one run: all 31 are filled, median 0.05 s, slowest
+1.08 s (`Eq_congr`); `suites/dttbench/RESULTS.md` has every problem. The
+Lean tactic, run here on the same machine (CanonicalLean v4.34.0,
+`canonical 10` in place of the Lean files' `canonical_min`, each term put
+back in the file and checked by Lean), fills the same 31, its slowest also
+`Eq_congr` at about 1.1 s of search.
 
 The port is not a transcription, and the file's header says why. In Lean a
 problem takes its inductive type, constructors and recursor as hypotheses.
 A Bend 2 def uses a parameter that is a function once, so here they are
 declarations of the file: a type former is a datatype with no constructor,
 and a constructor or a recursor is a def with the hypothesis's type and no
-content, a recursion on an argument of a type that has no value. bend2
-takes such a def as total, never unfolds it, and lets it be called any
-number of times. The search is run with no match (a match on that argument
-would prove anything), which is the benchmark's own rule: the answer is a
-term.
+content. bend2 has no axioms, so such a def takes an argument `w` of a type
+that has no value (the token) and recurses on it: bend2 takes it as total,
+never unfolds it, and lets it be called any number of times. A problem
+takes `w` too. The search is run with no match (a match on `w` would prove
+anything), which is the benchmark's own rule: the answer is a term.
 
-What the suite found:
+The first run filled 17 of the 31, and the tool took seconds where Lean
+takes none. What the suite found, each fixed since:
 
 - **A flaw in how Canonical names the binders of a term it prints.** A
   lambda's binders that are already in scope were renamed one at a time, so
   `x => x1 => r(x, x1)` under an `x` was printed `x1 => x1 => r(x1, x1)`.
-  Ten of the 31 problems were found by the search and refused by bend2 for
-  it. It is fixed in the engine's fork. The Lean tactic does not meet it:
-  it gives every variable a name with a unique number in it, so no renamed
-  name falls on another one. It shows with a front end that sends plain
-  names, as this one does (`x`, `x1` are this tool's own names for unnamed
-  binders).
-- **A lambda's binder is used once.** `powerset_mono` needs one twice.
-  bend2 takes `+a => ..` for a plain binder whose type is data; the tool
-  gives the search a lambda binder with the count its function type
-  states, and does not write the `+`.
-- `Eq_congr` and `EqvGen_mono` run out of time.
+  Ten problems were found by the search and refused by bend2 for it. Fixed
+  in the engine's fork. The Lean tactic does not meet it: it gives every
+  variable a name with a unique number in it. It shows with a front end
+  that sends plain names, as this one does.
+- **The token was searched for.** Canonical goes by size, and `w` written at
+  every use of a hypothesis made `Relation_TransGen_trans` 2.1 million steps
+  where the Lean tactic's own problem takes this engine 573. With one
+  hypothesis of a type that has no value in the context, the defs that take
+  one are now given to the search with it applied, and the printer writes it
+  back (`src/trim.ts`): 18,652 steps.
+- **Every hole was given Bend's equality**, its rewrite and the three
+  `Equal` lemmas, also a hole whose problem names no equality: each is one
+  more choice wherever a type is wanted. They are now left out when nothing
+  names them, and the quantities too: 497 steps.
+- **A lambda's variable was used once.** `powerset_mono` needs one twice.
+  bend2 takes `+a => ..` for a variable of data whatever the function type
+  says: the search may now use such a variable again, and a term bend2
+  refuses for it is written with the `+`.
+- **The learned heuristic was off.** It is on in the Lean tactic, and
+  `Eq_congr` is not found within 30 s without it. It is now on here too
+  (`--no-ai` turns it off); NNG is the same with and without it.
 
 ## What Canonical sees
 

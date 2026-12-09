@@ -418,11 +418,35 @@ export class Translator {
     while (t.$ === "All") {
       const dom = this.type(t.A, sc);
       const [x, sc2, name] = this.bind(sc, t.k, t.A);
-      params.push(this.linear ? IR.used(IR.decl(name, dom), quantity(t.q)) : IR.decl(name, dom));
+      // a lambda may take a binder of data as `+x`, whatever its type says
+      const q = quantity(t.q);
+      params.push(this.linear ? IR.used(IR.decl(name, dom), q === 1 && this.data(t.A, sc) ? 2 : q) : IR.decl(name, dom));
       sc = sc2;
       t = this.wnf(t.B(x));
     }
     return IR.expr(this.spine(t, kind(), sc), params);
+  }
+
+  // Whether T is a type of data (of kind Data: its values may be used any
+  // number of times), as far as its head says: a datatype declared so, or a
+  // variable applied whose type ends in Data.
+  private data(T: HTerm, sc: Scope): boolean {
+    try {
+      let t = B.term_strip(this.wnf(T));
+      while (t.$ === "App") {
+        t = B.term_strip(this.wnf(t.f));
+      }
+      const tld = t.$ === "ADT" ? this.book.tlds[t.k] : undefined;
+      const ty = t.$ === "Var" ? sc.vars.get(t.i)?.ty : tld?.$ === "ADT" ? tld.T : undefined;
+      if (ty === undefined) {
+        return false;
+      }
+      const ret = B.term_strip(B.tele_unbind(this.book, ty).ret);
+      const g = ret.$ === "Typ" ? B.term_strip(ret.g) : null;
+      return g !== null && g.$ === "Qua" && g.q.$ === "Many";
+    } catch {
+      return false;
+    }
   }
 
   // tm, of type ty, in eta-long form: `shape` is the arity the position

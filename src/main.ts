@@ -69,7 +69,8 @@ holes filled. Says how each hole was filled, or why it was not.
                      (default $CANONICAL_ENGINE, then engine/target/release)
   --threads N        Canonical's threads, per search (default 4)
   --max-mem MB       Canonical's memory, per search (default 2048)
-  --ai               Canonical's learned heuristic (needs a GPU; slow to start)
+  --no-ai            without Canonical's learned heuristic (on by default, as
+                     in the Lean tactic; it comes in a second into a search)
 
 Exits 0 when every hole asked for is filled, 1 when one is not, 2 on misuse.`;
 
@@ -97,7 +98,7 @@ function args_parse(argv: string[]): Args {
     refine: { on: false, rounds: 3, model: MODEL, via: "auto", alone: false }, partial: false,
     solve: {
       premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
-      verbose: false, dump: null, threads: 4, max_mem: 2048, ai: false,
+      verbose: false, dump: null, threads: 4, max_mem: 2048, ai: true,
     },
   };
   const files: string[] = [];
@@ -156,6 +157,7 @@ function args_parse(argv: string[]): Args {
       case "--threads": a.solve.threads = number(1, true); break;
       case "--max-mem": a.solve.max_mem = number(64, true); break;
       case "--ai": a.solve.ai = true; break;
+      case "--no-ai": a.solve.ai = false; break;
       default: {
         if (flag.startsWith("-")) {
           throw new Misuse("unknown option " + flag);
