@@ -693,10 +693,22 @@ term put back in the file and checked by Lean): every problem returns
 within 1.1 s of search, all but two within 0.1 s. So on this suite the tool
 is behind the tactic it is built on: four problems short, and seconds where
 Lean takes none on `Relation_TransGen_trans`, `ReflTransGen_head` and
-`TransGen_lift`. Why is not measured. What differs is known: the search
-here is also given Bend's own equality, its rewrite and the three `Equal`
-lemmas, it counts uses, and each hypothesis is a def with a rule of its own
-where Lean has a bound variable.
+`TransGen_lift`.
+
+The engine is not the reason: given the problem the Lean tactic exports, it
+takes 573 steps on `Relation_TransGen_trans`; given this tool's, 2.1
+million. Two things this side adds make the difference, measured by taking
+each out of the problem sent:
+
+- the argument `w` that every hypothesis takes in this port (below): without
+  it, 18,652 steps;
+- Bend's equality, its rewrite and the three `Equal` lemmas, which the tool
+  gives the search for every hole, also one that names no equality: without
+  them too, 497 steps.
+
+With both out, 29 of the 31 are found, each within 0.7 s. The two left are
+`powerset_mono` (below) and `Eq_congr`, which this engine does not find from
+Lean's own export either.
 
 The port is not a transcription, and the file's header says why. In Lean a
 problem takes its inductive type, constructors and recursor as hypotheses.
