@@ -685,9 +685,18 @@ recursor. `suites/dttbench/dttbench.bend` states them in Bend 2.
     bun suites/run.ts suites/dttbench/dttbench.bend --timeout 10
 
 Measured on 2026-12-09, one run: 27 of the 31 are filled within 10 s (median
-0.07 s), 28 within 60 s; `suites/dttbench/RESULTS.md` has every problem. The
-suite's authors publish no table to set beside it, and it was not run with
-the Lean tactic here.
+0.07 s), 28 within 60 s; `suites/dttbench/RESULTS.md` has every problem.
+
+The Lean tactic fills all 31. Run here on the same machine (CanonicalLean
+v4.34.0, `canonical 10` in place of the Lean files' `canonical_min`, each
+term put back in the file and checked by Lean): every problem returns
+within 1.1 s of search, all but two within 0.1 s. So on this suite the tool
+is behind the tactic it is built on: four problems short, and seconds where
+Lean takes none on `Relation_TransGen_trans`, `ReflTransGen_head` and
+`TransGen_lift`. Why is not measured. What differs is known: the search
+here is also given Bend's own equality, its rewrite and the three `Equal`
+lemmas, it counts uses, and each hypothesis is a def with a rule of its own
+where Lean has a bound variable.
 
 The port is not a transcription, and the file's header says why. In Lean a
 problem takes its inductive type, constructors and recursor as hypotheses.
@@ -702,14 +711,19 @@ term.
 
 What the suite found:
 
-- **A bug in Canonical's output**, in the code this tool shares with the
-  Lean tactic. A lambda's binders that are already in scope were renamed
-  one at a time, so `x => x1 => r(x, x1)` under an `x` was printed
-  `x1 => x1 => r(x1, x1)`. Ten of the 31 problems were found by the search
-  and refused by bend2 for it. It is fixed in the engine's fork.
-- **A lambda's binder is used once.** `powerset_mono` needs one twice. Bend
-  writes that `+a => ..` when the binder's type is data; the tool gives the
-  search every lambda binder for one use, and does not write the `+`.
+- **A flaw in how Canonical names the binders of a term it prints.** A
+  lambda's binders that are already in scope were renamed one at a time, so
+  `x => x1 => r(x, x1)` under an `x` was printed `x1 => x1 => r(x1, x1)`.
+  Ten of the 31 problems were found by the search and refused by bend2 for
+  it. It is fixed in the engine's fork. The Lean tactic does not meet it:
+  it gives every variable a name with a unique number in it, so no renamed
+  name falls on another one. It shows with a front end that sends plain
+  names, as this one does (`x`, `x1` are this tool's own names for unnamed
+  binders).
+- **A lambda's binder is used once.** `powerset_mono` needs one twice.
+  bend2 takes `+a => ..` for a plain binder whose type is data; the tool
+  gives the search a lambda binder with the count its function type
+  states, and does not write the `+`.
 - `Eq_congr` and `EqvGen_mono` run out of time.
 
 ## What Canonical sees

@@ -48,3 +48,12 @@ The first run filled 17: for ten problems the term bend2 was given was not the t
 had found. Canonical renames the binders of a lambda that are already in scope, one at a time,
 so `x => x1 => r(x, x1)` under an `x` came out as `x1 => x1 => r(x1, x1)`. Fixed in the engine's
 fork (the binders of one group are renamed apart from each other too).
+
+## The Lean tactic on the same problems
+
+CanonicalLean v4.34.0 on Lean 4.34.0, the same machine and day: DTTBench's Lean files, one problem
+a file, `canonical 10` in place of `canonical_min`. All 31 are found, and all 31 terms check when
+put back in the file. A file takes 1.34 to 2.47 s of wall time, of which 1.4 s is Lean loading
+the tactic (a file that imports it and proves `True`): the slowest searches are `Eq_congr`
+(about 1.1 s) and `EqvGen_mono` (about 0.3 s), two of the four this tool does not fill.
+`canonical_min` itself was not run: its pinned version of CanonicalLean has no released build.
