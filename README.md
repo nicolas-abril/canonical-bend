@@ -103,6 +103,9 @@ link it from a directory of your `PATH` to call it from anywhere.
     --premise NAME     a def the search may also use; may be repeated
     --only-premises    use only the defs the goal names and the --premise ones
     --no-pairs         no case splits on two variables at once
+    --no-narrow        no search with only the defs the goal names (and the
+                       --premise ones) before the one with every def above
+                       the hole
     --split-depth N    nested case splits (default 2; 0 for none)
     --no-linear        do not have Canonical count uses: it then proposes terms
                        that use a variable more often than bend2 allows, and
@@ -509,6 +512,25 @@ side goals, the goal's constructors and the counterexample check (this run,
 against the code before them): 657 filled before, 696 after; 40 laws
 gained, 18 of them without search, and one lost, which the code before
 filled in the last of its 20 seconds.
+
+### The goal's own premises first
+
+Canonical goes by size, and every def it is offered is one more choice at
+every hole: a file's defs can put a short proof out of reach. On DTTBench
+with every def of the file offered, 20 of the 31 are filled; with the
+problem's own premises, 31. So a hole is now searched first with the defs
+its goal and hypotheses name and the `--premise` ones, for a quarter of each
+round, and then with every def above it (`--no-narrow`: only the latter).
+DTTBench with every def offered: 30 of 31. NNG the same way: 68 of 74,
+against 67.
+
+On the 1,500 laws drawn from BendHub, both ways back to back on the same
+machine (2026-12-09, 20 s a law; 1,186 laws whose file checks that day): 701
+filled against 690, 59.1% against 58.2%. 16 laws are gained and 5 lost, the
+5 being ones the search filled in the last three seconds of the 20: the
+first search takes time from the second. Files that bend2 takes a second or
+more to check are left out of it (that was added after this run, for one law
+of such a file that ran over its time).
 
 ### With `--refine`
 

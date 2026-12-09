@@ -19,6 +19,7 @@ export type Options = {
   linear: boolean;          // the engine counts uses (not with --no-linear)
   avoid: Set<string>;       // defs never used: their statements were found false
   side: boolean;            // a lemma's equation arguments may be left as holes
+  narrow: boolean;          // the premises the goal names are searched first
 };
 
 // A recursive call of the hole's def that bend2's descent accepts: the

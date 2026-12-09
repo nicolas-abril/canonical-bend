@@ -31,6 +31,8 @@ holes filled. Says how each hole was filled, or why it was not.
   --premise NAME     a def the search may also use; may be repeated
   --only-premises    use only the defs the goal names and the --premise ones
   --no-pairs         no case splits on two variables at once
+  --no-narrow        no search with only the defs the goal names before the
+                     one with every def of the file
   --split-depth N    nested case splits (default 2; 0 for none)
   --no-linear        do not have Canonical count uses: it then proposes terms
                      that use a variable more often than bend2 allows, and
@@ -97,7 +99,7 @@ function args_parse(argv: string[]): Args {
     file: "", holes: [], dry: false, deps: true, out: null, json: false, bend2: undefined, engine: undefined,
     refine: { on: false, rounds: 3, model: MODEL, via: "auto", alone: false }, partial: false,
     solve: {
-      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
+      premises: [], only_premises: false, linear: true, avoid: new Set(), simp: true, forward: true, side: true, narrow: true, timeout: 30, count: 16, pairs: true, split_depth: 2,
       verbose: false, dump: null, threads: 4, max_mem: 2048, ai: true,
     },
   };
@@ -126,6 +128,7 @@ function args_parse(argv: string[]): Args {
       case "--premise": a.solve.premises.push(value()); break;
       case "--only-premises": a.solve.only_premises = true; break;
       case "--no-pairs": a.solve.pairs = false; break;
+      case "--no-narrow": a.solve.narrow = false; break;
       case "--split-depth": a.solve.split_depth = number(0, true); break;
       case "--no-linear": a.solve.linear = false; break;
       case "--no-simp": a.solve.simp = false; break;

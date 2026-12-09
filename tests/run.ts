@@ -222,6 +222,16 @@ await cli("cli_world", ["world.bend", "--only-premises", "--premise", "Rel_one",
     : w?.term !== "k(+x => f(x, x))" ? "twice: " + String(w?.term)
     : n?.term !== "mk(w, A, x1 => x11 => r(x1, x11))" ? "named: " + String(n?.term) : null;
 });
+// the same file with every def offered: the premises asked for are searched
+// first, and --no-narrow leaves that search out
+await cli("cli_narrow", ["world.bend", "--hole", "named", "--premise", "mk", "--split-depth", "0", "--timeout", "5", "--json", "--dry-run"], (d, out, code) => {
+  const h = JSON.parse(out).holes[0];
+  return code !== 0 || h.status !== "filled" ? "exit " + String(code) : h.steps > 100 ? "steps: " + String(h.steps) : null;
+});
+await cli("cli_no_narrow", ["world.bend", "--hole", "named", "--premise", "mk", "--no-narrow", "--split-depth", "0", "--timeout", "5", "--json", "--dry-run"], (d, out, code) => {
+  const h = JSON.parse(out).holes[0];
+  return code !== 0 || h.status !== "filled" ? "exit " + String(code) : h.steps <= 100 ? "steps: " + String(h.steps) : null;
+});
 // without --refine nothing is asked, and --partial alone is refused
 await cli("cli_refine_off", ["refine.bend", "--partial"], (d, out, code) => code !== 2 ? "exit " + String(code) : null);
 process.stdout.write(failed === 0 ? "all passed\n" : String(failed) + " failed\n");

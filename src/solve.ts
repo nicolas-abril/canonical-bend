@@ -120,6 +120,18 @@ type State = {
   // accepts stands, and the search goes on at the hole it leaves
   forward: Array<Forward & { ok: boolean | null }> | undefined;
   exhausted: boolean;
+  // The problem with the premises the goal and the context name, and the
+  // ones asked for, when the whole file's make a larger one: it is searched
+  // first. Canonical goes by size, and every def offered is one more choice
+  // at every hole, so the file's defs can put a short proof out of reach.
+  // (undefined: not built yet; it is built at the first search, and not at
+  // all where the whole problem took long to build or bend2 takes long over
+  // the file: a second problem, and the checks of its terms, would cost the
+  // hole the time a search of it could save)
+  narrow: Problem | null | undefined;
+  built: number;              // the seconds the whole problem took to build
+  narrow_out: boolean;        // that search found all it has
+  narrow_plain_out: boolean;  // and its search with no side goals
   // the search with no side goals found all it has
   plain_out: boolean;
   // two engines side by side ran out of memory here: one from now on
@@ -202,6 +214,7 @@ export class Solver {
   private cheap = false;
   // and in a few milliseconds
   private quick = false;
+  private per = 0;   // the seconds bend2 takes to check the file
   // above zero under a step whose hole waits with its matches (see solve)
   private hold = 0;
   // the variables in scope where the outermost of those steps was taken:
@@ -340,7 +353,7 @@ export class Solver {
       }
       st = {
         probe: pr, problem: null, taken: new Set(), baseline, def: pr.ok ? pr.info.def : null, live: false, skips: 0,
-        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, plain_out: false, lone: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
+        solution: null, dead: !pr.ok, refl: false, cex: false, simp: undefined, forward: undefined, exhausted: false, narrow: undefined, built: 0, narrow_out: false, narrow_plain_out: false, plain_out: false, lone: false, tried: 0, refused: new Set(), pending: new Set(), splits: null,
       };
       if (pr.ok) {
         const info = pr.info;
@@ -360,7 +373,9 @@ export class Solver {
             && e.def === info.def && e.spn !== undefined && e.spn.beg === mark.err?.spn?.beg;
         }
         try {
+          const t0 = performance.now();
           st.problem = problem_build(info, this.o, st.live, this.gone(key, info), !this.inner.has(key));
+          st.built = (performance.now() - t0) / 1000;
         } catch (e) {
           // what is left to refuse: a goal bend2 itself cannot evaluate
           if (e instanceof Unsupported) {
@@ -392,7 +407,9 @@ export class Solver {
   // (`round`: the slice of the round, where the search was given more: a
   // search that ends before its time, at its count of candidates, is run
   // again in the next round for the next ones)
-  private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number, round: number = slice): Promise<void> {
+  // `narrow`: the search of st.narrow, which settles nothing about the hole
+  // when it ends with no term.
+  private async direct(site: Site, st: State, info: HoleInfo, problem: Problem, slice: number, round: number = slice, narrow: boolean = false): Promise<void> {
     this.tick();
     const stmt = is_stmt(site);
     // With side goals the problem has every lemma with an equation to prove
@@ -405,7 +422,7 @@ export class Solver {
     // only, by one engine, and so is one a pair ran out of memory on.
     problem.bytes ??= JSON.stringify(problem.decl).length;
     const lone = problem.plain !== null && (st.lone || problem.bytes > LARGE);
-    const both = problem.plain !== null && !st.plain_out && !lone;
+    const both = problem.plain !== null && !(narrow ? st.narrow_plain_out : st.plain_out) && !lone;
     const decls = problem.plain === null ? [problem.decl] : lone ? [problem.plain] : both ? [problem.plain, problem.decl] : [problem.decl];
     if (this.o.dump !== null) {
       fs.mkdirSync(this.o.dump, { recursive: true });
@@ -560,9 +577,18 @@ export class Solver {
     for (const x of runs) {
       this.steps += x.steps;
     }
-    st.tried = round;
     st.skips = Math.max(st.skips, skips);
-    this.log("  search (" + slice.toFixed(2) + "s): " + (both ? show(runs[0]) + "; with side goals: " : "") + show(r));
+    this.log("  search (" + slice.toFixed(2) + "s" + (narrow ? ", the premises the goal names" : "") + "): " + (both ? show(runs[0]) + "; with side goals: " : "") + show(r));
+    if (narrow) {
+      if (both && runs[0].done === "exhausted") {
+        st.narrow_plain_out = true;
+      }
+      if (runs.some((x) => x.done === "memory") || ((r.done === "exhausted" || r.done === "error") && st.pending.size === 0) || r.done === "error") {
+        st.narrow_out = true;
+      }
+      return;
+    }
+    st.tried = round;
     if (both && runs[0].done === "exhausted") {
       st.plain_out = true;
     }
@@ -767,6 +793,24 @@ export class Solver {
     // the end of them.
     const search = async (alone: boolean): Promise<void> => {
       if (st.problem !== null && !(st.problem instanceof Unsupported) && !st.exhausted && st.tried < slice) {
+        // the goal's own premises first, for a quarter of the slice
+        if (st.narrow === undefined) {
+          st.narrow = null;
+          if (!this.o.only_premises && this.o.narrow && st.built < 0.5 && this.per < 1) {
+            try {
+              const n = problem_build(info, { ...this.o, only_premises: true }, st.live, this.gone(key, info), !this.inner.has(key));
+              st.narrow = (n.decl.typ?.lets.length ?? 0) < (st.problem.decl.typ?.lets.length ?? 0) ? n : null;
+            } catch {
+              st.narrow = null;
+            }
+          }
+        }
+        if (st.narrow !== null && !st.narrow_out && slice > 0) {
+          await this.direct(site, st, info, st.narrow, slice / 4, slice, true);
+          if (st.solution !== null || this.remaining() <= 0) {
+            return;
+          }
+        }
         // with nothing else to try, the search may as well take all the time
         await this.direct(site, st, info, st.problem, alone && (st.splits ?? []).length === 0 && st.simp === null && depth === 0 && !sub ? this.remaining() : slice, slice);
       }
@@ -1213,6 +1257,7 @@ export class Solver {
       // where bend2 checks the file quickly: the hole's own checks say.
       const st0 = await this.state(site);
       const per = (performance.now() - start) / 3000;
+      this.per = per;
       // A statement that is false at an instance has no proof: no search.
       const alone = this.o.refine !== null && this.o.refine.alone;
       cex = st0.probe.ok && !alone ? refute(st0.probe.info) : null;
