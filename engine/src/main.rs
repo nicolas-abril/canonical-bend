@@ -11,22 +11,23 @@
 //!   {"error": MESSAGE}                   Canonical refused the problem
 //!
 //! Nothing of the search lives here: the type theory, the constraint solving,
-//! the heuristics and the parallel iterative deepening are the canonical-core
-//! and canonical-compat crates, from a fork that adds one thing to upstream:
-//! a declaration may carry a quantity (`usage`), and the search then counts
-//! uses (canonical_core::linear).
+//! the heuristics and the parallel search are the canonical-core and
+//! canonical-compat crates, from a fork that adds two things to upstream: a
+//! declaration may carry a quantity (`usage`), and the search then counts
+//! uses (canonical_core::linear); and the prover gives its terms as it finds
+//! them, cheapest first (Prover::prove_each), where upstream's returns them
+//! once it has the count asked for.
 
 mod alloc;
 
 use canonical_compat::ir::{IRDecl, IRExpr};
-use canonical_core::core::Term;
-use canonical_core::prover::Prover;
-use canonical_core::search::RUN;
+use canonical_core::prover::{Prover, Run};
 use serde::Deserialize;
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[global_allocator]
@@ -160,6 +161,8 @@ fn main() {
     }
 
     let start = Instant::now();
+    let run = Run::new(None);
+    let worker_run: Arc<Run> = run.clone();
     let worker = std::thread::Builder::new()
         .stack_size(1 << 30)
         .spawn(move || {
@@ -176,28 +179,39 @@ fn main() {
             if ai {
                 canonical_core::ai::start(&tokens);
             }
-            let prover = Prover::new(decl.downgrade());
-            let seen: Mutex<HashSet<String>> = Mutex::new(HashSet::new());
-            let (result, _) = prover.prove(
-                &|term: Term| {
-                    let bindings = term.base.borrow().gamma.linked.as_ref().unwrap().borrow().node.bindings.clone();
-                    let expr = IRExpr::from_lambda::<false>(term, bindings, false);
-                    let line = serde_json::json!({ "term": expr.spine }).to_string();
-                    let mut seen = seen.lock().unwrap();
-                    if FOUND.load(Ordering::Relaxed) >= count || !seen.insert(line.clone()) {
-                        return;
-                    }
+            let stop_run = worker_run.clone();
+            let mut prover = Prover::new(decl.downgrade(), worker_run);
+            let mut seen: HashSet<String> = HashSet::new();
+            // Upstream's prover holds its terms until it has `count` of them.
+            // Each is wanted as soon as it exists: they are taken as the
+            // search completes them, and at the end of each round cheapest
+            // first (Prover::prove_each); the same term may come again.
+            let mut give = |prover: &mut Prover| {
+                let expr = IRExpr::from(&*prover);
+                let line = serde_json::json!({ "term": expr.spine }).to_string();
+                if FOUND.load(Ordering::Relaxed) >= count || !stop_run.get() {
+                    return ControlFlow::Break(());
+                }
+                if seen.insert(line.clone()) {
                     say(&line);
                     if FOUND.fetch_add(1, Ordering::Relaxed) + 1 >= count {
-                        RUN.store(false, Ordering::Relaxed);
+                        return ControlFlow::Break(());
                     }
-                },
-                false,
-            );
+                }
+                ControlFlow::Continue(())
+            };
+            let solutions = prover.prove_each(usize::MAX, false, false, &mut give);
+            // (the last round's terms: given already, unless the search ended without a round
+            // after it, as when it was exhausted)
+            if FOUND.load(Ordering::Relaxed) < count && stop_run.get() {
+                let _ = prover.prove_held(solutions, &mut give);
+            }
+            let steps = prover.search_root.borrow().steps;
             FINISHED.store(true, Ordering::Release);
             // The problem is leaked on purpose: the process ends here.
+            std::mem::forget(prover);
             std::mem::forget(decl);
-            result.steps
+            steps
         })
         .expect("worker thread");
 
@@ -207,7 +221,7 @@ fn main() {
     while !FINISHED.load(Ordering::Acquire) {
         std::thread::sleep(Duration::from_millis(5));
         if !reason.is_empty() {
-            // The search reads RUN between steps; a step that does not come
+            // The search reads `run` between steps; a step that does not come
             // back (a unification that never ends) would hold the process
             // past its bound.
             if asked.map_or(false, |t| t.elapsed() > Duration::from_secs(1)) {
@@ -237,7 +251,7 @@ fn main() {
             std::process::exit(0);
         }
         if !reason.is_empty() {
-            RUN.store(false, Ordering::Relaxed);
+            run.flag.store(false, Ordering::Relaxed);
             asked = Some(Instant::now());
         }
     }

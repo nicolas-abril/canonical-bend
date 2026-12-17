@@ -16,7 +16,8 @@
 // The learned heuristic is off (--no-ai), and so is the search with the
 // goal's own premises (--no-narrow): the first changes the order terms come
 // in, the second gives as many as its share of the time allows, and the
-// second run is held to the first one's terms.
+// second run is held to the first one's terms. A term the second run has not
+// come to is looked for in a third, longer one.
 //
 //   bun tests/linear.ts [NAME...]
 
@@ -71,11 +72,22 @@ for (const f of fs.readdirSync(DIR).filter((f) => f.endsWith(".bend")).sort()) {
   // and is not refused for its uses)
   const marked = (v: Verdict, next: Verdict | undefined): boolean =>
     next !== undefined && next.term.replace(/\+(\w+ =>)/g, "$1") === v.term && next.term !== v.term && !about_uses(next.refusal);
-  const leaks = counted.filter((v, i) => about_uses(v.refusal) && !marked(v, counted[i + 1]));
+  const leaked = (vs: Verdict[]): Verdict[] => vs.filter((v, i) => about_uses(v.refusal) && !marked(v, vs[i + 1]));
+  const leaks = leaked(counted);
   // (the first three quarters of the first run: its last terms are of a
   // size the second run, cut at its count, has not seen all the terms of,
   // and which of them come first is not the same from run to run)
-  const lost = free.slice(0, Math.floor(free.length * 3 / 4)).filter((v) => !about_uses(v.refusal) && !found.has(v.term));
+  let lost = free.slice(0, Math.floor(free.length * 3 / 4)).filter((v) => !about_uses(v.refusal) && !found.has(v.term));
+  // (the search comes to terms in an order of their cost that counting
+  // changes: variables that may be used once keep the parts of a term
+  // that could use them in one search, where they would be searched apart.
+  // A term the second run has not come to is looked for further on.)
+  if (lost.length > 0) {
+    const further = run(file, 30000, 90, []);
+    further.forEach((v) => found.add(v.term));
+    leaks.push(...leaked(further));
+    lost = lost.filter((v) => !found.has(v.term));
+  }
   const cut = free.filter((v) => about_uses(v.refusal)).length;
   const ok = leaks.length === 0 && lost.length === 0 && free.length > 0 && cut > 0;
   process.stdout.write((ok ? "ok    " : "FAIL  ") + name.padEnd(20) + " without counting " + String(cut) + " of " + String(free.length)

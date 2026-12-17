@@ -46,15 +46,26 @@ tests/cases/nat_add_zero.bend:4:3 in add_zero: FILLED (0.31s, 3 searches, 2 cand
   workspace; `engine/` is a short `main` around its `canonical-core` and
   `canonical-compat` crates. It reads a problem in Canonical's own JSON format
   (the one its Lean tactic exports) and streams the terms it finds. The type
-  theory, the constraint solving, the heuristics and the parallel iterative
-  deepening are all upstream's.
-- **One patch to Canonical: quantities.** Canonical was written for Lean,
-  where a variable may be used any number of times; bend2 counts uses. The
-  crates come from a [fork](https://github.com/nicolas-abril/Canonical) that
-  is upstream at a pinned commit plus one change (about 150 lines, see below):
-  a declaration may carry a quantity, and the search refuses an assignment
-  that uses a variable more often than its quantity allows. A problem with no
-  quantities searches exactly as upstream does.
+  theory, the constraint solving, the heuristics and the parallel search (in
+  rounds of growing fuel, the independent parts of a term searched apart) are
+  all upstream's.
+- **Two patches to Canonical.** The crates come from a
+  [fork](https://github.com/nicolas-abril/Canonical) that is upstream at a
+  pinned commit plus two changes:
+  - *Quantities* (about 200 lines, see below). Canonical was written for
+    Lean, where a variable may be used any number of times; bend2 counts
+    uses. A declaration may carry a quantity, and the search refuses an
+    assignment that uses a variable more often than its quantity allows; the
+    parts of a term that could use the same linear variable are searched
+    together. A problem with no quantities searches exactly as upstream does.
+  - *Terms as they come, cheapest first* (`Prover::prove_each`). Upstream's
+    prover returns its terms once it has the count asked for; this tool
+    checks each term with bend2 as it comes and does not know how many it
+    will need. Each term the search completes is given at once, and at the
+    end of each round the round's terms that fit its fuel as a whole,
+    cheapest first: parts searched apart each fit the fuel alone, and their
+    combinations would otherwise be given in any order (nearly all of them
+    one part's cheap alternatives, such as an erased argument's).
 
 - **A language model, only when asked** (`--refine`). `src/refine.ts` has
   what the model is told and how its answer is read, `src/primer.md` what it
@@ -532,6 +543,18 @@ first search takes time from the second. Files that bend2 takes a second or
 more to check are left out of it (that was added after this run, for one law
 of such a file that ran over its time).
 
+### Upstream's new search
+
+Canonical's search was rewritten upstream on 2026-12-15 (commit 5a26204,
+"Independence": the parts of a term that no longer depend on each other are
+searched apart). This tool moved to it on 2026-12-17. On the same 1,500 laws,
+the engine before and after back to back on the same machines (20 s a law):
+710 filled against 702. 13 laws are gained and 5 lost, and the time on the
+697 both fill is the same (median 0.59 s against 0.58 s). One of the five,
+`C.Int.abs`, shows what moved: the new search comes to `0n` before `n` in a
+case of a `match`, bend2 cannot refute `0n` from that case alone, and the
+other case then has no answer.
+
 ### With `--refine`
 
 Of the 499 laws not filled above, 435 have a goal to give a model: the
@@ -639,6 +662,8 @@ has every problem):
 | time on the 59 both solve in 5 s: median | 0.020 s | 0.052 s | |
 | the same, mean | 0.18 s | 0.27 s | |
 
+With upstream's new search (2026-12-17, 30 s): the same 68.
+
 On what both solve, Lean's tactic is quicker on 42 problems and this tool on
 17. 45 of this tool's 68 proofs need no step of the engine: `{==}`, rewriting
 and the steps on the hypotheses, at the hole or under a `match`. Each part
@@ -707,12 +732,21 @@ recursor. `suites/dttbench/dttbench.bend` states them in Bend 2.
 
     bun suites/run.ts suites/dttbench/dttbench.bend --timeout 10
 
-Measured on 2026-12-09, one run: all 31 are filled, median 0.05 s, slowest
-1.08 s (`Eq_congr`); `suites/dttbench/RESULTS.md` has every problem. The
+Measured on 2026-12-09, one run, with the engine before upstream's new
+search: all 31 are filled, median 0.05 s, slowest 1.08 s (`Eq_congr`). The
 Lean tactic, run here on the same machine (CanonicalLean v4.34.0,
 `canonical 10` in place of the Lean files' `canonical_min`, each term put
 back in the file and checked by Lean), fills the same 31, its slowest also
 `Eq_congr` at about 1.1 s of search.
+
+With upstream's new search (2026-12-17): 30 of 31 on the same laptop, all 31
+on the cluster's machines. `EqvGen_mono` takes the new search 3.3 million
+steps where the one before took 274 thousand: 6.6 s on the cluster, over the
+10 s on the laptop. Lean's own export of the problem behaves the same in the
+engine (10 s on one thread against 0.9 s before), so the cause is upstream's
+search, not this port. The other 30 are filled within 1.2 s (`Eq_congr`),
+median 0.04 s.
+`suites/dttbench/RESULTS.md` has every problem.
 
 The port is not a transcription, and the file's header says why. In Lean a
 problem takes its inductive type, constructors and recursor as hypotheses.
@@ -731,10 +765,12 @@ takes none. What the suite found, each fixed since:
 - **A flaw in how Canonical names the binders of a term it prints.** A
   lambda's binders that are already in scope were renamed one at a time, so
   `x => x1 => r(x, x1)` under an `x` was printed `x1 => x1 => r(x1, x1)`.
-  Ten problems were found by the search and refused by bend2 for it. Fixed
-  in the engine's fork. The Lean tactic does not meet it: it gives every
-  variable a name with a unique number in it. It shows with a front end
-  that sends plain names, as this one does.
+  Ten problems were found by the search and refused by bend2 for it. The
+  Lean tactic does not meet it: it gives every variable a name with a unique
+  number in it. It shows with a front end that sends plain names, as this
+  one does. Fixed in the engine's fork, reported upstream
+  ([#19](https://github.com/chasenorman/Canonical/issues/19)) and fixed
+  there in the release this tool now builds on.
 - **The token was searched for.** Canonical goes by size, and `w` written at
   every use of a hypothesis made `Relation_TransGen_trans` 2.1 million steps
   where the Lean tactic's own problem takes this engine 573. With one
@@ -807,14 +843,16 @@ example no term satisfies, so bend2 judges every term found. Searched without
 counting, about a third of the terms are refused by bend2 for their uses;
 with counting none must be (a lambda's variable used twice aside, which is
 written again as `+x`), and the terms bend2 judged on other grounds without
-counting must be found again.
+counting must be found again (further on, in a longer run, if need be:
+counting changes the order the search comes to terms in). It is best run
+after a change to the search or the printing.
 
 ## Credit and license
 
 The search engine is **Canonical** by **Chase Norman** (MIT):
 [chasenorman/Canonical](https://github.com/chasenorman/Canonical), built from
 the fork [nicolas-abril/Canonical](https://github.com/nicolas-abril/Canonical)
-(branch `linearity`: upstream plus the quantities patch and a fix to the names of printed binders) at the commit pinned
+(branch `linearity-v2`: upstream plus the quantities patch and `prove_each`) at the commit pinned
 in `engine/Cargo.toml`. **Bend 2** is
 [bendlang/bend](https://github.com/bendlang/bend) (Apache-2.0), fetched at the
 commit in `vendor/bend2.rev` and not redistributed here. This repository is
